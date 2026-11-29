@@ -3370,6 +3370,135 @@ class TauNode:
                 "Could not record group poll identity", exc_info=True
             )
 
+    def _matching_retired_group(
+        self,
+        sender_hash: str,
+        group: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """The retained retired record matching the carried group.
+
+        The carried roster must be the exact roster this node retired
+        (creator, name and members all match the retained record),
+        and both the sender and this node must be on it.  A group
+        this node left, or a retired id whose record was evicted from
+        the capped retained cache, stays refused.  The id derivation
+        (or the attestation, for a secret group) already bound the
+        carried roster to the id before this runs — see
+        :meth:`_accept_group_message` — so this pins the carried
+        roster to the exact roster this node retired.  Returns the
+        retained record (a fresh dict), or ``None``.
+        """
+        group_id = group.get("id") or ""
+        if self.groups.is_left(group_id):
+            return None
+        retired = self.groups.get_retired(group_id)
+        if retired is None:
+            return None
+        if (retired.get("creator") or "").lower() != (
+            group.get("creator") or ""
+        ).lower():
+            return None
+        if sanitize_group_name(retired.get("name")) != sanitize_group_name(
+            group.get("name")
+        ):
+            return None
+        members = [str(m).lower() for m in (group.get("members") or [])]
+        retained = [str(m).lower() for m in (retired.get("members") or [])]
+        if sorted(members) != sorted(retained):
+            return None
+        own_hash = (self.destination_hexhash or "").lower()
+        sender = (sender_hash or "").lower()
+        if sender not in members or own_hash not in members:
+            return None
+        return retired
+
+    def _accept_retired_group_poll(
+        self,
+        sender_hash: str,
+        group: Dict[str, Any],
+        poll_options: Any,
+        held_stored_at: Optional[float],
+        held_by: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Accept a genuinely in-flight poll for a retained retired group.
+
+        A poll posted while the group was live can arrive after a
+        rename or roster change retired its id — on the relayed path,
+        from a holder the author's sweep deposited it with before the
+        retirement.  Refusing it loses the poll, and a close deferred
+        for it (see :meth:`_accept_retired_group_poll_close`) can then
+        never resolve.  But a poll carries visible text, so accepting
+        one under a retired id must not re-open the smuggled-post hole
+        #851 closed: the poll must prove it was posted while the group
+        was live, and the proof cannot be its own ``sent_at`` — the
+        author controls that clock and can backdate it past the
+        retirement.
+
+        The proof is the relay's deposit time against this node's
+        retirement time — the two clocks the author controls neither
+        of.  ``held_stored_at`` is when the holder that served this
+        envelope stored it, on the holder's clock (see
+        :meth:`_handle_mail_fetch`); the retained retired record
+        carries ``retired_at``, stamped on this node's clock when the
+        group was retired (see :meth:`tau.groups.GroupStore._retire`).
+        A poll whose envelope was stored before the retirement was
+        in flight while the group was live; one stored after it was
+        posted under a dead id.  The holder must also not be the
+        poll's author: an author serving its own envelope could forge
+        the deposit time.  A poll with no proof — the live path
+        carries none, an old holder sends none, a record retired
+        before ``retired_at`` existed has none — stays refused, and
+        an ordinary message (no poll options) never takes this path
+        at all, so a removed member still cannot post into a retired
+        group.  The sender must be on the retired roster with this
+        node, and the carried roster must be the retained one (see
+        :meth:`_matching_retired_group`).
+
+        Returns the retained retired record for the poll to be stored
+        under, without restoring the group (a later ordinary message
+        for the retired id is still refused).  The poll is stored
+        whole — it is a genuine poll, so its text renders and its
+        identity is recorded for its close (see
+        :meth:`_record_group_poll_identity`).
+
+        Residual assumption, stated plainly: the two clocks are
+        different clocks, so a holder whose clock lags this node's by
+        more than the gap between the retirement and a deposit made
+        just after it could admit a poll deposited just after the
+        retirement.  The author cannot create that skew — only
+        exploit skew that already exists, within the minutes after
+        the retirement — where a backdated ``sent_at`` needs no skew
+        at all and works forever.  Clock discipline (NTP) is what
+        bounds the window in practice.
+        """
+        try:
+            clean_poll_options(poll_options)
+        except PostError:
+            return None
+        retired = self._matching_retired_group(sender_hash, group)
+        if retired is None:
+            return None
+        if not isinstance(held_by, str) or not held_by:
+            return None
+        if held_by.lower() == (sender_hash or "").lower():
+            return None
+        if (
+            not isinstance(held_stored_at, (int, float))
+            or isinstance(held_stored_at, bool)
+            or not math.isfinite(held_stored_at)
+        ):
+            return None
+        retired_at = retired.get("retired_at")
+        if (
+            not isinstance(retired_at, (int, float))
+            or isinstance(retired_at, bool)
+            or not math.isfinite(retired_at)
+        ):
+            return None
+        if float(held_stored_at) >= float(retired_at):
+            return None
+        return retired
+
     def _accept_retired_group_poll_close(
         self,
         sender_hash: str,
@@ -3422,25 +3551,8 @@ class TauNode:
         if target["author"] != sender:
             return None
         group_id = group.get("id") or ""
-        if self.groups.is_left(group_id):
-            return None
-        retired = self.groups.get_retired(group_id)
+        retired = self._matching_retired_group(sender_hash, group)
         if retired is None:
-            return None
-        if (retired.get("creator") or "").lower() != (
-            group.get("creator") or ""
-        ).lower():
-            return None
-        if sanitize_group_name(retired.get("name")) != sanitize_group_name(
-            group.get("name")
-        ):
-            return None
-        members = [str(m).lower() for m in (group.get("members") or [])]
-        retained = [str(m).lower() for m in (retired.get("members") or [])]
-        if sorted(members) != sorted(retained):
-            return None
-        own_hash = (self.destination_hexhash or "").lower()
-        if sender not in members or own_hash not in members:
             return None
         if not self._has_retired_group_poll(group_id, sender, target):
             # No genuine poll by this sender on record yet: the close
@@ -3469,6 +3581,9 @@ class TauNode:
         topic_sent_at: Optional[float] = None,
         announcements_sent_at: Optional[float] = None,
         poll_close: Optional[Dict[str, Any]] = None,
+        poll_options: Optional[Any] = None,
+        held_stored_at: Optional[float] = None,
+        held_by: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Validate a group message's roster; pin the group on first sight.
 
@@ -3507,6 +3622,16 @@ class TauNode:
         returned record then carries ``retired_poll_close_deferred``
         and the handlers answer transiently, so the sender retries
         once the poll arrives.
+        ``poll_options`` is the message's poll options, when it
+        carries any, with ``held_stored_at`` / ``held_by`` the relay
+        proof for them: when the ordinary pin refuses the message
+        because its group id is retired, a poll is accepted on its
+        own narrow path (see :meth:`_accept_retired_group_poll`)
+        only when a relay stored its envelope before this node
+        retired the group.  The live path carries no proof, so a
+        live poll leg under a retired id is still refused; the poll
+        lands instead through a holder copy the author's sweep
+        deposited while the group was live.
         """
         members = group.get("members") or []
         own_hash = self.destination_hexhash
@@ -3555,6 +3680,21 @@ class TauNode:
             # on its own (see _accept_retired_group_poll_close).
             return self._accept_retired_group_poll_close(
                 sender_hash, group, poll_close
+            )
+        if poll_options is not None:
+            # A poll for a retired group id: the roster was retired
+            # by a rename or roster change, so the ordinary pin
+            # refuses it — but a poll a relay stored before the
+            # retirement was posted while the group was live, so it
+            # takes its own narrow path (see
+            # _accept_retired_group_poll).  Without the relay proof
+            # this still refuses: the live path carries none.
+            return self._accept_retired_group_poll(
+                sender_hash,
+                group,
+                poll_options,
+                held_stored_at,
+                held_by,
             )
         return None
 
@@ -3648,6 +3788,7 @@ class TauNode:
             topic_sent_at=message.get("group_topic_sent_at"),
             announcements_sent_at=message.get("group_announcements_sent_at"),
             poll_close=message.get("poll_close"),
+            poll_options=message.get("poll_options"),
         )
         if group is None:
             log.info(
@@ -5599,6 +5740,14 @@ class TauNode:
                     "id": envelope.id,
                     "blob": blob_text,
                     "expires_at": envelope.expires_at,
+                    # When this holder stored the envelope, on its
+                    # own clock: the recipient needs it to prove a
+                    # relayed poll was in flight before its group
+                    # was retired (see
+                    # TauNode._accept_retired_group_poll).  It
+                    # travels outside the sealed blob because the
+                    # holder — not the sender — records it.
+                    "stored_at": envelope.stored_at,
                 }
             )
             budget -= len(blob_text)
@@ -9436,8 +9585,25 @@ class TauNode:
                 new_acks.append(message_id)
                 continue
             message = payload
+            # The holder's deposit time is a late poll's in-flight
+            # proof (see _accept_retired_group_poll): a value the
+            # sender never supplies is no proof, so only a finite
+            # number from the fetch response counts — and only from
+            # a holder other than the sender, which the delivery
+            # checks before accepting anything on it.
+            stored_at = item.get("stored_at")
+            if (
+                not isinstance(stored_at, (int, float))
+                or isinstance(stored_at, bool)
+                or not math.isfinite(stored_at)
+            ):
+                stored_at = None
             try:
-                delivered = self._deliver_collected(message)
+                delivered = self._deliver_collected(
+                    message,
+                    held_stored_at=stored_at,
+                    held_by=peer.hexhash,
+                )
             except DeliveryDeferredError as exc:
                 # The delivery could not be recorded (for example the
                 # group-reaction cleanup could not persist): do NOT
@@ -9517,6 +9683,12 @@ class TauNode:
                     payload,
                     held_id=envelope.id,
                     held_to=self.destination.hash,
+                    # This node is the holder here, so its own
+                    # deposit record is the proof — on its own
+                    # clock, the same clock the retirement stamp
+                    # uses (see _accept_retired_group_poll).
+                    held_stored_at=envelope.stored_at,
+                    held_by=self.destination_hexhash,
                 )
             except DeliveryDeferredError as exc:
                 log.warning(
@@ -10426,6 +10598,8 @@ class TauNode:
         *,
         held_id: Optional[str] = None,
         held_to: Optional[bytes] = None,
+        held_stored_at: Optional[float] = None,
+        held_by: Optional[str] = None,
     ) -> bool:
         """Hand a decrypted relayed message to the user, at most once.
 
@@ -10439,6 +10613,14 @@ class TauNode:
         transaction reloads the mailbox from disk, so the recheck
         sees the drop and the delivery is deferred before anything
         is stored or published.
+
+        ``held_stored_at`` / ``held_by`` are the relay proof for a
+        group poll: when the holder that served this envelope stored
+        it, on the holder's clock, and which peer served it (see
+        :meth:`_accept_retired_group_poll`).  A poll for a retired
+        group id is accepted only on that proof, so a relayed leg
+        without it — an old holder, a local copy with no record —
+        is refused exactly like a live one.
         """
         sender = message.get("from")
         if self.blocklist.is_blocked(
@@ -10566,6 +10748,9 @@ class TauNode:
                 topic_sent_at=group.get("topic_sent_at"),
                 announcements_sent_at=group.get("announcements_sent_at"),
                 poll_close=message.get("poll_close"),
+                poll_options=message.get("poll_options"),
+                held_stored_at=held_stored_at,
+                held_by=held_by,
             )
             if pinned is None:
                 log.info(

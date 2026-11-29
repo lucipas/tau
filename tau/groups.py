@@ -237,6 +237,20 @@ def _valid_group(raw: Any) -> Optional[Dict[str, Any]]:
             return None
         if not math.isfinite(roster_sent_at):
             return None
+    # When this node retired the group (its own clock), or None when
+    # never retired — or retired before this field existed.  A late
+    # poll for a retired group is accepted only when a relay stored
+    # it before this stamp (see tau.node._accept_retired_group_poll):
+    # the stamp and the relay's deposit time are the two clocks the
+    # poll's author controls neither of.
+    retired_at = raw.get("retired_at")
+    if retired_at is not None:
+        try:
+            retired_at = float(retired_at)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(retired_at):
+            return None
     # The creator-set topic, and the sent_at of the creator message that
     # last pinned it (None when never set or set locally before any
     # message carried it).  Same staleness rule as the roster: only a
@@ -320,6 +334,7 @@ def _valid_group(raw: Any) -> Optional[Dict[str, Any]]:
         "secret": secret,
         "roster_attestation": attestation,
         "roster_sent_at": roster_sent_at,
+        "retired_at": retired_at,
         "topic": clean_group_topic(raw.get("topic")),
         "topic_sent_at": topic_sent_at,
         "announcements_only": announcements_only,
@@ -502,7 +517,26 @@ class GroupStore:
                 del self._retired[: len(self._retired) - MAX_RETIRED_GROUPS]
                 for old_id in dropped:
                     self._retired_groups.pop(old_id, None)
-        self._retired_groups[group_id] = dict(group)
+        retired = dict(group)
+        # Stamp the retirement on this node's own clock: a late poll
+        # is accepted only when a relay stored it before this moment
+        # (see tau.node._accept_retired_group_poll), so the stamp is
+        # taken here, where the retirement happens — never read back
+        # from a clock the poll's author controls.  A group retired
+        # twice keeps its first stamp: the second call only re-asserts
+        # the same retirement, and a later stamp would refuse a poll
+        # that was genuinely in flight at the first one.
+        previous = self._retired_groups.get(group_id)
+        previous_at = previous.get("retired_at") if previous else None
+        if (
+            isinstance(previous_at, (int, float))
+            and not isinstance(previous_at, bool)
+            and math.isfinite(previous_at)
+        ):
+            retired["retired_at"] = float(previous_at)
+        else:
+            retired["retired_at"] = time.time()
+        self._retired_groups[group_id] = retired
         # Keep the creator evidence even after the record itself is
         # evicted: lineage verification (see :meth:`lineage`) needs
         # it long after the roster is forgotten.

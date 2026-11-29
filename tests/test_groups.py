@@ -2324,6 +2324,31 @@ def test_group_store_retired_group_record_is_retained(tmp_path):
     assert store.get_retired(group["id"])["members"] == [OWN_HASH, OTHER_HASH]
 
 
+def test_group_store_retired_record_carries_retired_at(tmp_path):
+    """#855: retiring stamps the record with this node's retirement
+    time, and the stamp survives a reload.  A record written before
+    the stamp existed loads with retired_at None, so a late poll for
+    it fails closed instead of trusting a missing stamp."""
+    store = GroupStore(tmp_path / "groups.json")
+    group = store.create("weekend", [OWN_HASH, OTHER_HASH], created_by=OWN_HASH)
+    assert store.get(group["id"])["retired_at"] is None
+    before = time.time()
+    store.update_members(
+        group["id"], [OWN_HASH, OTHER_HASH, THIRD_HASH], created_by=OWN_HASH
+    )
+    after = time.time()
+    retained = store.get_retired(group["id"])
+    assert retained is not None
+    assert before <= retained["retired_at"] <= after
+    reloaded = GroupStore(tmp_path / "groups.json")
+    assert reloaded.get_retired(group["id"]) == retained
+    raw = json.loads((tmp_path / "groups.json").read_text())
+    del raw["retired_groups"][0]["retired_at"]
+    (tmp_path / "groups.json").write_text(json.dumps(raw))
+    legacy = GroupStore(tmp_path / "groups.json")
+    assert legacy.get_retired(group["id"])["retired_at"] is None
+
+
 def test_pinned_group_falls_back_to_retained_record(tmp_path):
     from tau.groups import pinned_group
 
