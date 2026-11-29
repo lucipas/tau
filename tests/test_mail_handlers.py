@@ -8833,20 +8833,25 @@ def test_late_poll_refused_when_holder_is_not_a_member(tmp_path):
     )
 
 
-def test_late_poll_deferred_inside_clock_skew_band(tmp_path):
-    """#856 Qodo Warning 2: the deposit time and the retirement stamp
+def test_late_poll_accepted_inside_clock_skew_band(tmp_path):
+    """#856 Qodo Critical 1: the deposit time and the retirement stamp
     come from different clocks.  A roster-member holder whose clock
     runs ahead can store a genuinely pre-retirement poll yet report
-    a stamp just past the retirement — refusing it would ack and drop
-    the only copy.  Inside the skew band the ordering is uncertain,
-    so the delivery defers (the holder keeps the copy) instead of
-    refusing; the close keeps deferring too."""
+    a stamp just past the retirement — deferring it could never
+    resolve, because neither stamp changes on retry: the holder
+    would expire the only copy while its close stayed deferred.
+    Inside the skew band the poll is accepted on the same
+    roster-member proof as a pre-retirement deposit; a repeated
+    fetch of the same envelope is already-seen, and the close then
+    lands instead of staying deferred behind it."""
+    from tau.group_polls import group_poll_tally
+
     node, author, author_hash, group_id, members = (
         _retired_group_without_poll_setup(tmp_path)
     )
     retired_at = node.groups.get_retired(group_id)["retired_at"]
     assert retired_at is not None
-    with pytest.raises(DeliveryDeferredError):
+    assert (
         _deliver_relayed_poll(
             node,
             author,
@@ -8855,17 +8860,53 @@ def test_late_poll_deferred_inside_clock_skew_band(tmp_path):
             creator_hash=author_hash,
             stored_at=retired_at + 100.0,
         )
+        is True
+    )
     history = node.inbox.list_messages(
         limit=None, group=group_id, direction=None
     )
-    assert not any(
-        record.get("poll_options") is not None for record in history
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
     )
-    deferred = _retired_poll_close_live(
+    assert poll_record["text"] == "which day?"
+    # A repeated fetch of the same envelope resolves terminally too:
+    # already seen, acked, no duplicate poll stored.
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at + 100.0,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert (
+        sum(
+            1
+            for record in history
+            if record.get("poll_options") is not None
+        )
+        == 1
+    )
+    close = _retired_poll_close_live(
         node, author, author_hash, group_id, members
     )
-    assert deferred["ok"] is False
-    assert deferred["error"]["code"] == "storage_failed"
+    assert close["ok"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["closed"]
+        is True
+    )
 
 
 def test_late_poll_refused_when_own_clock_reads_past_retirement(tmp_path):
