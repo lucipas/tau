@@ -8515,7 +8515,7 @@ def _deliver_relayed_poll(
     message_id="retired-poll-1",
     sent_at=1000.0,
     stored_at=None,
-    holder_hash="cd" * 16,
+    holder_hash=None,
     text="which day?",
     poll_options=("Saturday", "Sunday"),
 ):
@@ -8523,8 +8523,14 @@ def _deliver_relayed_poll(
 
     ``stored_at`` is when the serving holder stored the envelope, on
     the holder's clock; ``holder_hash`` is the peer that served it.
+    The default holder is the third roster member: the deposit time
+    is only a proof from a holder on the retired roster, so an
+    arbitrary relay (or the author) cannot vouch for it — pass an
+    explicit ``holder_hash`` to test those refusals.
     ``poll_options=None`` seals an ordinary message instead of a poll.
     """
+    if holder_hash is None:
+        holder_hash = members[2]
     node.identity = RNS.Identity()
     blob = seal_message(
         sender,
@@ -8793,11 +8799,112 @@ def test_late_poll_refused_when_holder_is_the_author(tmp_path):
     )
 
 
+def test_late_poll_refused_when_holder_is_not_a_member(tmp_path):
+    """#856 Qodo Critical 1: the deposit time travels outside the
+    sealed blob, and mail is collected from every peer in the
+    registry — so a removed member serving its own post-retirement
+    poll through a second identity it controls could report a
+    pre-retirement stamp and smuggle the poll in.  A holder that is
+    not on the retained roster cannot vouch for the deposit time,
+    even with a pre-retirement stamp: roster membership is
+    creator-admitted, so a Sybil cannot join it."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+            holder_hash="cd" * 16,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+
+
+def test_late_poll_deferred_inside_clock_skew_band(tmp_path):
+    """#856 Qodo Warning 2: the deposit time and the retirement stamp
+    come from different clocks.  A roster-member holder whose clock
+    runs ahead can store a genuinely pre-retirement poll yet report
+    a stamp just past the retirement — refusing it would ack and drop
+    the only copy.  Inside the skew band the ordering is uncertain,
+    so the delivery defers (the holder keeps the copy) instead of
+    refusing; the close keeps deferring too."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    with pytest.raises(DeliveryDeferredError):
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at + 100.0,
+        )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+    deferred = _retired_poll_close_live(
+        node, author, author_hash, group_id, members
+    )
+    assert deferred["ok"] is False
+    assert deferred["error"]["code"] == "storage_failed"
+
+
+def test_late_poll_refused_when_own_clock_reads_past_retirement(tmp_path):
+    """#856 Qodo Warning 2: the skew band never applies to this
+    node's own held copies — both stamps are on this node's clock
+    there, so a deposit that reads past the retirement is certainly
+    a later deposit, and stays refused instead of deferring."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at + 100.0,
+            holder_hash="ab" * 16,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+
+
 def test_late_poll_refused_when_stored_after_retirement(tmp_path):
     """#855: a backdated sent_at is not the gate.  The poll claims
     sent_at 1000.0 — before the retirement — but the holder stored it
-    after this node retired the group, so it was posted under a dead
-    id and stays refused."""
+    well after this node retired the group, so it was posted under a
+    dead id and stays refused.  The stamp sits beyond the clock-skew
+    band (see test_late_poll_deferred_inside_clock_skew_band), so
+    the ordering is certain, not uncertain."""
     node, author, author_hash, group_id, members = (
         _retired_group_without_poll_setup(tmp_path)
     )
@@ -8811,7 +8918,7 @@ def test_late_poll_refused_when_stored_after_retirement(tmp_path):
             members,
             creator_hash=author_hash,
             sent_at=1000.0,
-            stored_at=retired_at + 100.0,
+            stored_at=retired_at + 1000.0,
         )
         is False
     )

@@ -417,6 +417,16 @@ _DEPOSIT_RETRY_AFTER = 3600.0
 # age is the only evidence available.  The window matches the deposit
 # retry interval.
 _HOLDER_RECORD_TTL = 3600.0
+# How far past this node's retirement stamp a relayed poll's deposit
+# time may read and still be treated as uncertain ordering rather than
+# certainly post-retirement (see TauNode._accept_retired_group_poll):
+# the deposit time and the retirement stamp come from different
+# clocks, and a holder whose clock runs ahead can report a genuinely
+# pre-retirement deposit as just past the stamp.  Five minutes covers
+# pathological-but-plausible clock error — NTP discipline is seconds —
+# and the acceptance rule itself does not move, so the band widens no
+# forgery window: a poll inside it is deferred, never accepted.
+_RETIRED_POLL_SKEW_TOLERANCE = 300.0
 _FETCH_BLOB_BUDGET = 40 * 1024
 # A file offer stays valid this long: the sender advertises the
 # Resource right after the offer is accepted, so an offer that is
@@ -3445,7 +3455,19 @@ class TauNode:
         in flight while the group was live; one stored after it was
         posted under a dead id.  The holder must also not be the
         poll's author: an author serving its own envelope could forge
-        the deposit time.  A poll with no proof — the live path
+        the deposit time — and because the deposit time travels
+        outside the sealed blob, any holder can report any value,
+        while mail is collected from every peer in the registry, so
+        the author could equally serve it through a second identity
+        it controls.  The holder must therefore be on the retained
+        retired roster: roster membership is creator-admitted, so a
+        Sybil cannot join it, and only a real (former) member can
+        vouch for the deposit time.  Collusion with another member
+        is a different, higher bar than a free second identity, and
+        matches the trust the roster already carries.  The local-held
+        path passes this naturally: the holder is this node, and
+        :meth:`_matching_retired_group` already requires this node
+        to be on the roster.  A poll with no proof — the live path
         carries none, an old holder sends none, a record retired
         before ``retired_at`` existed has none — stays refused, and
         an ordinary message (no poll options) never takes this path
@@ -3459,7 +3481,13 @@ class TauNode:
         for the retired id is still refused).  The poll is stored
         whole — it is a genuine poll, so its text renders and its
         identity is recorded for its close (see
-        :meth:`_record_group_poll_identity`).
+        :meth:`_record_group_poll_identity`).  When the deposit time
+        falls inside the clock-skew band just past the retirement
+        stamp, the returned record instead carries
+        ``retired_poll_deferred``: the ordering is uncertain, so the
+        caller defers the delivery rather than refusing it (see
+        :meth:`_deliver_collected`) — the envelope is not acked and
+        the holder keeps the only copy.
 
         Residual assumption, stated plainly: the two clocks are
         different clocks, so a holder whose clock lags this node's by
@@ -3469,7 +3497,8 @@ class TauNode:
         exploit skew that already exists, within the minutes after
         the retirement — where a backdated ``sent_at`` needs no skew
         at all and works forever.  Clock discipline (NTP) is what
-        bounds the window in practice.
+        bounds the window in practice.  The skew band does not widen
+        that window: a poll inside it is deferred, never accepted.
         """
         try:
             clean_poll_options(poll_options)
@@ -3481,6 +3510,18 @@ class TauNode:
         if not isinstance(held_by, str) or not held_by:
             return None
         if held_by.lower() == (sender_hash or "").lower():
+            return None
+        # The deposit time travels outside the sealed blob, so any
+        # holder can report any value — and mail is collected from
+        # every peer in the registry, so a removed member can mint a
+        # second identity, serve its own post-retirement poll, and
+        # backdate the stamp.  Only a holder on the retained roster
+        # can vouch for it: roster membership is creator-admitted,
+        # so a Sybil cannot join it.
+        retained_members = [
+            str(member).lower() for member in (retired.get("members") or [])
+        ]
+        if held_by.lower() not in retained_members:
             return None
         if (
             not isinstance(held_stored_at, (int, float))
@@ -3496,6 +3537,27 @@ class TauNode:
         ):
             return None
         if float(held_stored_at) >= float(retired_at):
+            # Certainly post-retirement, or uncertain by clock skew?
+            # A remote holder's clock can run ahead of this node's,
+            # so a deposit made just before the retirement can read
+            # just past the stamp.  Inside the skew band the ordering
+            # is genuinely uncertain: return the record flagged for
+            # deferral instead of refusing, so the caller does not
+            # ack the envelope and the holder keeps the only copy.
+            # Beyond the band the deposit is certainly post-retirement
+            # and stays refused.  The band never applies to this
+            # node's own held copies: both stamps are on this node's
+            # clock there, so a later stamp is certainly a later
+            # deposit.
+            own_hash = (self.destination_hexhash or "").lower()
+            if (
+                held_by.lower() != own_hash
+                and float(held_stored_at)
+                < float(retired_at) + _RETIRED_POLL_SKEW_TOLERANCE
+            ):
+                deferred = dict(retired)
+                deferred["retired_poll_deferred"] = True
+                return deferred
             return None
         return retired
 
@@ -3627,8 +3689,10 @@ class TauNode:
         proof for them: when the ordinary pin refuses the message
         because its group id is retired, a poll is accepted on its
         own narrow path (see :meth:`_accept_retired_group_poll`)
-        only when a relay stored its envelope before this node
-        retired the group.  The live path carries no proof, so a
+        only when a relay on the retired roster stored its envelope
+        before this node retired the group.  A deposit time inside
+        the clock-skew band just past the retirement stamp defers
+        instead of refusing.  The live path carries no proof, so a
         live poll leg under a retired id is still refused; the poll
         lands instead through a holder copy the author's sweep
         deposited while the group was live.
@@ -9589,8 +9653,9 @@ class TauNode:
             # proof (see _accept_retired_group_poll): a value the
             # sender never supplies is no proof, so only a finite
             # number from the fetch response counts — and only from
-            # a holder other than the sender, which the delivery
-            # checks before accepting anything on it.
+            # a holder other than the sender and on the retired
+            # roster, which the delivery checks before accepting
+            # anything on it.
             stored_at = item.get("stored_at")
             if (
                 not isinstance(stored_at, (int, float))
@@ -10773,6 +10838,25 @@ class TauNode:
                 )
                 raise DeliveryDeferredError(
                     "group poll has not arrived yet"
+                )
+            if pinned.get("retired_poll_deferred"):
+                # Same shape as the close deferral: the poll's
+                # deposit time falls inside the clock-skew band past
+                # the retirement stamp, so its ordering is uncertain
+                # — returning False would ack the envelope and let
+                # the holder drop the only copy of a poll that may
+                # still be genuine (see _accept_retired_group_poll).
+                # The live path never produces this flag: it carries
+                # no relay proof, so a live poll is refused outright.
+                log.info(
+                    "Deferring relayed retired-group poll from "
+                    "%s: its deposit time is inside the clock-skew "
+                    "band past the retirement for group %s",
+                    sender[:8] if sender else "unknown",
+                    pinned.get("name"),
+                )
+                raise DeliveryDeferredError(
+                    "group poll deposit time is inside the clock-skew band"
                 )
             if pinned.get("retired_poll_close"):
                 # Same as the live path: a close accepted under a
