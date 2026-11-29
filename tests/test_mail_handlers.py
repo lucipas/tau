@@ -8444,3 +8444,715 @@ def test_retired_group_poll_close_lands_after_imported_poll_is_evicted(tmp_path)
     )
     assert close_record["text"] == "closed the poll"
     assert node.groups.get_retired(group_id) is not None
+
+# -- late polls for retired groups (issue #855) -----------------------------
+
+
+def _retired_group_without_poll_setup(tmp_path):
+    """A holder node whose group is retired before its poll arrives.
+
+    Returns ``(node, author, author_hash, group_id, members)``: an
+    ordinary message pins the group, then a successor drops the third
+    member and retires the id — the poll itself never arrives, so the
+    group is retired and the poll is unknown to this node.  Unlike
+    :func:`_retired_poll_setup`, the poll is not delivered first.
+    """
+    holder_hash = "ab" * 16
+    author = RNS.Identity()
+    author_hash = destination_hash(author).hex()
+    third = RNS.Identity()
+    third_hash = destination_hash(third).hex()
+    received = []
+    node = make_node(tmp_path, on_message=received.append)
+    node.destination = SimpleNamespace(
+        hexhash=holder_hash, hash=bytes.fromhex(holder_hash)
+    )
+    members = [author_hash, holder_hash, third_hash]
+    group_id = derive_group_id(author_hash, "weekend", members)
+    pinned = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "weekend plans",
+            message_id="retired-pin-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=900.0,
+        ),
+        remote_identity=author,
+    )
+    assert pinned["ok"] is True
+    new_members = [author_hash, holder_hash]
+    successor_id = derive_group_id(author_hash, "weekend", new_members)
+    successor = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "weekend continues",
+            message_id="retired-successor-1",
+            group_id=successor_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=new_members,
+            sent_at=1100.0,
+            renamed_from=[group_id],
+        ),
+        remote_identity=author,
+    )
+    assert successor["ok"] is True
+    assert node.groups.get(group_id) is None
+    assert node.groups.get_retired(group_id) is not None
+    return node, author, author_hash, group_id, members
+
+
+def _deliver_relayed_poll(
+    node,
+    sender,
+    group_id,
+    members,
+    *,
+    creator_hash,
+    message_id="retired-poll-1",
+    sent_at=1000.0,
+    stored_at=None,
+    holder_hash=None,
+    text="which day?",
+    poll_options=("Saturday", "Sunday"),
+):
+    """Deliver one sealed poll leg as a holder fetched it.
+
+    ``stored_at`` is when the serving holder stored the envelope, on
+    the holder's clock; ``holder_hash`` is the peer that served it.
+    The default holder is the third roster member: the deposit time
+    is only a proof from a holder on the retired roster, so an
+    arbitrary relay (or the author) cannot vouch for it — pass an
+    explicit ``holder_hash`` to test those refusals.
+    ``poll_options=None`` seals an ordinary message instead of a poll.
+    """
+    if holder_hash is None:
+        holder_hash = members[2]
+    node.identity = RNS.Identity()
+    blob = seal_message(
+        sender,
+        sender_name="alice",
+        recipient_public_key=node.identity.get_public_key(),
+        message_id=message_id,
+        text=text,
+        sent_at=sent_at,
+        group={
+            "id": group_id,
+            "name": "weekend",
+            "creator": creator_hash,
+            "members": members,
+        },
+        poll_options=list(poll_options) if poll_options is not None else None,
+    )
+    return node._deliver_collected(
+        open_message(node.identity, blob),
+        held_stored_at=stored_at,
+        held_by=holder_hash,
+    )
+
+
+def _retired_poll_close_live(
+    node, author, author_hash, group_id, members, *, message_id="retired-close-1"
+):
+    """Send the retired-group poll close on the live path."""
+    return call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "closed the poll",
+            message_id=message_id,
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2000.0,
+            poll_close={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+
+
+def test_late_poll_lands_when_relayed_with_in_flight_proof(tmp_path):
+    """#855: a poll a relay stored before the retirement lands on the
+    wire — no history import.  The holder's deposit time, not the
+    poll's backdated sent_at, is the in-flight proof: the poll claims
+    sent_at 1000.0 on the author's clock, but the holder stored it
+    before this node retired the group, so it was posted while the
+    group was live.  The close then lands on its retry."""
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+        )
+        is True
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert poll_record["text"] == "which day?"
+    # The landing recorded the poll's durable identity, so its close
+    # survives inbox eviction too.
+    assert node.mailbox.has_group_poll_identity(author_hash, group_id, 1000.0)
+    close = _retired_poll_close_live(
+        node, author, author_hash, group_id, members
+    )
+    assert close["ok"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["closed"]
+        is True
+    )
+    assert node.groups.get_retired(group_id) is not None
+
+
+def test_retired_group_poll_close_lands_after_relayed_poll_arrives(tmp_path):
+    """#855, close-first order on the relayed path: a close fetched
+    ahead of its poll defers (the holder keeps it), the poll lands on
+    a later fetch, and the close fetched again then lands — no history
+    import anywhere."""
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    # The close outruns its poll: deferred, nothing stored.
+    node.identity = RNS.Identity()
+    close_identity = node.identity
+    blob = seal_message(
+        author,
+        sender_name="alice",
+        recipient_public_key=node.identity.get_public_key(),
+        message_id="retired-close-1",
+        text="closed the poll",
+        sent_at=2000.0,
+        group={
+            "id": group_id,
+            "name": "weekend",
+            "creator": author_hash,
+            "members": members,
+        },
+        poll_close={"author": author_hash, "sent_at": 1000.0},
+    )
+    with pytest.raises(DeliveryDeferredError):
+        node._deliver_collected(open_message(close_identity, blob))
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_close") is not None for record in history
+    )
+    # The poll lands on a later fetch, with its in-flight proof.
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+        )
+        is True
+    )
+    # The close fetched again now lands, and the poll renders closed.
+    assert (
+        node._deliver_collected(open_message(close_identity, blob)) is True
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["closed"]
+        is True
+    )
+
+
+def test_retired_group_poll_close_lands_after_relayed_poll_arrives_live_close(
+    tmp_path,
+):
+    """#855, close-first order with a live close: the close is told to
+    retry (storage_failed), the poll lands on a fetch, and the live
+    close retry then lands — no history import anywhere."""
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    deferred = _retired_poll_close_live(
+        node, author, author_hash, group_id, members
+    )
+    assert deferred["ok"] is False
+    assert deferred["error"]["code"] == "storage_failed"
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+        )
+        is True
+    )
+    close = _retired_poll_close_live(
+        node, author, author_hash, group_id, members
+    )
+    assert close["ok"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["closed"]
+        is True
+    )
+
+
+def test_late_poll_refused_without_relay_proof(tmp_path):
+    """#855: a relayed poll with no deposit time is still refused — a
+    value the sender never supplies is no proof, so an old holder (or
+    a leg with the proof stripped) cannot smuggle a poll in.  The
+    fetch acks and drops it, and the close keeps deferring."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=None,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+    deferred = _retired_poll_close_live(
+        node, author, author_hash, group_id, members
+    )
+    assert deferred["ok"] is False
+    assert deferred["error"]["code"] == "storage_failed"
+
+
+def test_late_poll_refused_when_holder_is_the_author(tmp_path):
+    """#855: the deposit time is only a proof from a relay other than
+    the poll's author — an author serving its own envelope could forge
+    the deposit time, so a poll fetched from the author stays refused
+    even with a pre-retirement stamp."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+            holder_hash=author_hash,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+
+
+def test_late_poll_refused_when_holder_is_not_a_member(tmp_path):
+    """#856 Qodo Critical 1: the deposit time travels outside the
+    sealed blob, and mail is collected from every peer in the
+    registry — so a removed member serving its own post-retirement
+    poll through a second identity it controls could report a
+    pre-retirement stamp and smuggle the poll in.  A holder that is
+    not on the retained roster cannot vouch for the deposit time,
+    even with a pre-retirement stamp: roster membership is
+    creator-admitted, so a Sybil cannot join it."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+            holder_hash="cd" * 16,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+
+
+def test_late_poll_accepted_inside_clock_skew_band(tmp_path):
+    """#856 Qodo Critical 1: the deposit time and the retirement stamp
+    come from different clocks.  A roster-member holder whose clock
+    runs ahead can store a genuinely pre-retirement poll yet report
+    a stamp just past the retirement — deferring it could never
+    resolve, because neither stamp changes on retry: the holder
+    would expire the only copy while its close stayed deferred.
+    Inside the skew band the poll is accepted on the same
+    roster-member proof as a pre-retirement deposit; a repeated
+    fetch of the same envelope is already-seen, and the close then
+    lands instead of staying deferred behind it."""
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at + 100.0,
+        )
+        is True
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert poll_record["text"] == "which day?"
+    # A repeated fetch of the same envelope resolves terminally too:
+    # already seen, acked, no duplicate poll stored.
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at + 100.0,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert (
+        sum(
+            1
+            for record in history
+            if record.get("poll_options") is not None
+        )
+        == 1
+    )
+    close = _retired_poll_close_live(
+        node, author, author_hash, group_id, members
+    )
+    assert close["ok"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["closed"]
+        is True
+    )
+
+
+def test_late_poll_refused_when_own_clock_reads_past_retirement(tmp_path):
+    """#856 Qodo Warning 2: the skew band never applies to this
+    node's own held copies — both stamps are on this node's clock
+    there, so a deposit that reads past the retirement is certainly
+    a later deposit, and stays refused instead of deferring."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at + 100.0,
+            holder_hash="ab" * 16,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+
+
+def test_late_poll_refused_when_stored_after_retirement(tmp_path):
+    """#855: a backdated sent_at is not the gate.  The poll claims
+    sent_at 1000.0 — before the retirement — but the holder stored it
+    well after this node retired the group, so it was posted under a
+    dead id and stays refused.  The stamp sits beyond the clock-skew
+    band (see test_late_poll_deferred_inside_clock_skew_band), so
+    the ordering is certain, not uncertain."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            sent_at=1000.0,
+            stored_at=retired_at + 1000.0,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+
+
+def test_late_poll_still_refused_on_the_live_path(tmp_path):
+    """#855: the live path carries no relay proof, so a live poll leg
+    under a retired id is still refused (not_a_member, terminal for
+    that leg).  The poll is not lost: it lands through a holder copy
+    the author's sweep deposited while the group was live."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    poll = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "which day?",
+            message_id="retired-poll-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=1000.0,
+            poll_options=["Saturday", "Sunday"],
+        ),
+        remote_identity=author,
+    )
+    assert poll["ok"] is False
+    assert poll["error"]["code"] == "not_a_member"
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+
+
+def test_late_ordinary_message_still_refused_when_relayed(tmp_path):
+    """#855: the relay proof opens the poll path only.  A plain post
+    under the retired id, with a valid pre-retirement deposit time,
+    is still refused — the smuggled-post hole #851 closed stays
+    closed."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+            poll_options=None,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(history) == 1
+    assert history[0]["id"] == "retired-pin-1"
+
+
+def test_late_poll_from_non_member_refused_when_relayed(tmp_path):
+    """#855: the proof does not replace the roster check.  A poll with
+    a valid pre-retirement deposit time, sent by a peer who is not on
+    the retired roster, stays refused."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    outsider = RNS.Identity()
+    assert (
+        _deliver_relayed_poll(
+            node,
+            outsider,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+        )
+        is False
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+
+
+def test_late_relayed_poll_close_lands_after_poll_is_evicted(tmp_path):
+    """#855 + #854 Warning 1 on the relayed path: a late poll that lands
+    through a holder records its durable identity, so its close still
+    lands after inbox retention evicts the poll record itself."""
+    node, author, author_hash, group_id, members = (
+        _retired_group_without_poll_setup(tmp_path)
+    )
+    retired_at = node.groups.get_retired(group_id)["retired_at"]
+    assert retired_at is not None
+    assert (
+        _deliver_relayed_poll(
+            node,
+            author,
+            group_id,
+            members,
+            creator_hash=author_hash,
+            stored_at=retired_at - 100.0,
+        )
+        is True
+    )
+    assert node.mailbox.has_group_poll_identity(author_hash, group_id, 1000.0)
+    fillers = [
+        {
+            "from": "filler",
+            "destination": "ab" * 16,
+            "text": f"filler {index}",
+            "sent_at": 2000.0 + index,
+            "received_at": 2000.0 + index,
+            "id": f"filler-{index}",
+            "kind": "chat",
+        }
+        for index in range(500)
+    ]
+    result = node.inbox.import_messages(
+        {"format": "tau-messages-export", "version": 1, "messages": fillers}
+    )
+    assert result["imported"] == 500
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not any(
+        record.get("poll_options") is not None for record in history
+    )
+    close = _retired_poll_close_live(
+        node, author, author_hash, group_id, members
+    )
+    assert close["ok"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    close_record = next(
+        record for record in history if record.get("poll_close") is not None
+    )
+    assert close_record["text"] == "closed the poll"
+    assert node.groups.get_retired(group_id) is not None
+
+
+def test_mail_fetch_serves_stored_at(tmp_path):
+    """The fetch response carries when the holder stored each envelope:
+    the recipient needs the deposit time to prove a relayed poll was
+    in flight before its group was retired (see
+    TauNode._accept_retired_group_poll)."""
+    holder = make_node(tmp_path)
+    sender = RNS.Identity()
+    recipient = RNS.Identity()
+    recipient_hash = destination_hash(recipient)
+    blob = seal_message(
+        sender,
+        sender_name="alice",
+        recipient_public_key=recipient.get_public_key(),
+        message_id="relay-stored-at-1",
+        text="held for you",
+        sent_at=55.0,
+    )
+    stored = call_handler(
+        holder._handle_mail_store,
+        build_mail_store(
+            to=recipient_hash.hex(),
+            message_id="relay-stored-at-1",
+            blob=blob,
+            expires_at=time.time() + 3600,
+        ),
+        remote_identity=sender,
+    )
+    assert stored["ok"] is True and stored["stored"] is True
+    fetched = call_handler(
+        holder._handle_mail_fetch, build_mail_fetch(), remote_identity=recipient
+    )
+    assert fetched["count"] == 1
+    item = fetched["messages"][0]
+    assert item["id"] == "relay-stored-at-1"
+    assert isinstance(item["stored_at"], float)
+    assert item["stored_at"] <= time.time()
+    envelope = holder.mailbox.held_for(recipient_hash)[0]
+    assert item["stored_at"] == envelope.stored_at
