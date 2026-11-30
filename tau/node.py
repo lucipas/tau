@@ -11772,9 +11772,16 @@ class TauNode:
                 )
             self.registry.record_delivered(peer.destination_hash)
             return response
-        except NotAllowedError:
-            # The peer is online and explicitly refused the message;
-            # queueing it would retry a refusal until its TTL expires.
+        except PeerRefusedError:
+            # The peer is online and explicitly refused the message —
+            # allow-list (NotAllowedError) or block-list ("unavailable"
+            # answers as a plain PeerRefusedError); queueing it would
+            # retry a refusal until its TTL expires, and a caller that
+            # counts queued as delivered (the DM poll-close sweep)
+            # would treat the refused message as sent.  A refusal is
+            # terminal, never queued: the class contract says so
+            # ("a refusal must never be retried"), and every other
+            # send path already treats it that way.
             if peer is not None:
                 self.mailbox.discard_sent(message_id)
             raise
@@ -12906,7 +12913,10 @@ class TauNode:
         where the sender is now, not where they were at start.  The
         update is a location message with the beacon marker, sent
         through the normal paths, so an unreachable peer queues it
-        in the outbox like any other message.  Only the counters move
+        in the outbox like any other message.  A peer that explicitly
+        refuses the update ends it as failed instead (the schedule
+        still advances, like a queued update, so the refusal is not
+        retried every mail-loop round).  Only the counters move
         on disk: a stop racing this send keeps its effect, since the
         persist step writes back just the sequence and the next
         update time.
@@ -12940,13 +12950,26 @@ class TauNode:
                 beacon, text, location, marker, now=now
             )
         else:
-            result = self.send_message(
-                bytes.fromhex(beacon.target),
-                text,
-                location=location,
-                beacon=marker,
-                kind="location",
-            )
+            try:
+                result = self.send_message(
+                    bytes.fromhex(beacon.target),
+                    text,
+                    location=location,
+                    beacon=marker,
+                    kind="location",
+                )
+            except PeerRefusedError as exc:
+                # A refused update can never land: the peer is online
+                # and said no, so the update is terminally failed
+                # instead of queued — but the schedule still advances,
+                # like a queued update does, or the beacon would stay
+                # due and retry the same refusal every mail-loop round.
+                log.warning(
+                    "Beacon update for %s refused: %s",
+                    beacon.target_name or beacon.target,
+                    exc,
+                )
+                result = {"ok": False, "refused": True, "error": str(exc)}
         beacon.updates_sent = seq
         beacon.next_update_at = now + beacon.interval
         try:
