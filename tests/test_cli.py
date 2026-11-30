@@ -11402,6 +11402,104 @@ def test_group_poll_tally_counts_post_rename_vote_and_unvote(tmp_path, capsys):
     assert tally["my_vote"] is None
 
 
+def test_messages_listing_clears_renamed_poll_vote_after_successor_unvote(
+    tmp_path, capsys
+):
+    # The display-side half of #873: a withdrawal recorded under the
+    # successor id must clear the poll posted under the predecessor
+    # in `tau messages` and `tau messages show`, not just in the
+    # unvote command's own tally.  The poll, vote and withdrawal are
+    # inbound — the default listing shows received mail only.
+    data_dir = _init_node(tmp_path, "node", "alice")
+    capsys.readouterr()
+    own_hash = _id_destination(data_dir, capsys)
+    from tau.groups import GroupStore
+
+    bob = "cd" * 16
+    store = GroupStore(data_dir / "groups.json")
+    group = store.create("weekend", [own_hash, bob], created_by=own_hash)
+    renamed = store.rename(group["id"], "road trip", created_by=own_hash)
+    config = TauConfig.resolve(data_dir=data_dir, name="alice")
+    inbox = Inbox(config.inbox_path)
+    inbox.append(
+        {
+            "from": "bob",
+            "destination": bob,
+            "text": "which day?",
+            "sent_at": 1000.0,
+            "received_at": 1001.0,
+            "id": "p" * 32,
+            "kind": "group",
+            "group": group["id"],
+            "group_name": "weekend",
+            "direction": "in",
+            "poll_options": ["Saturday", "Sunday"],
+        }
+    )
+    inbox.append(
+        {
+            "from": "bob",
+            "destination": bob,
+            "text": "voted: Saturday",
+            "sent_at": 1002.0,
+            "received_at": 1002.0,
+            "id": "v" * 32,
+            "kind": "group",
+            "group": group["id"],
+            "group_name": "weekend",
+            "direction": "in",
+            "poll_vote": {
+                "target": {"author": bob, "sent_at": 1000.0},
+                "option": 0,
+            },
+        }
+    )
+    inbox.append(
+        {
+            "from": "bob",
+            "destination": bob,
+            "text": "withdrew vote",
+            "sent_at": 1005.0,
+            "received_at": 1005.0,
+            "id": "u" * 32,
+            "kind": "group",
+            "group": renamed["id"],
+            "group_name": "road trip",
+            "direction": "in",
+            "poll_unvote": {"author": bob, "sent_at": 1000.0},
+        }
+    )
+    code = cli.main(
+        [
+            "messages",
+            "--group",
+            "road trip",
+            "--data-dir",
+            str(data_dir),
+            "--json",
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    poll = next(m for m in payload["messages"] if m.get("poll_options"))
+    assert poll["poll"]["total"] == 0
+    assert poll["poll"]["counts"] == [0, 0]
+    assert poll["poll"]["voters"] == []
+    # The unfiltered listing and the single-message view agree.
+    code = cli.main(["messages", "--data-dir", str(data_dir), "--json"])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    poll = next(m for m in payload["messages"] if m.get("poll_options"))
+    assert poll["poll"]["total"] == 0
+    code = cli.main(
+        ["messages", "show", "pppp", "--data-dir", str(data_dir), "--json"]
+    )
+    assert code == 0
+    shown = json.loads(capsys.readouterr().out)["message"]
+    assert shown["poll"]["total"] == 0
+    assert shown["poll"]["counts"] == [0, 0]
+
+
 def test_group_unvote_refuses_without_standing_vote(
     tmp_path, capsys, monkeypatch
 ):

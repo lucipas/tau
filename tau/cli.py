@@ -11676,7 +11676,9 @@ def cmd_search(args: argparse.Namespace) -> int:
             and not is_dm_poll_close(entry)
         ]
         # Poll questions render with their tally, like `tau messages`.
-        _attach_group_poll_tallies(inbox, inbox_hits, own_hash)
+        _attach_group_poll_tallies(
+            inbox, inbox_hits, own_hash, GroupStore(config.groups_path)
+        )
         _attach_dm_poll_tallies(inbox, inbox_hits, own_hash)
         # A stored reaction from a non-member must never be displayed
         # on a group message, like `tau messages`: filter the listed
@@ -18695,14 +18697,18 @@ def _attach_group_poll_tallies(
     inbox: Inbox,
     entries: List[Dict[str, Any]],
     own_hash: Optional[str],
+    store: Optional[GroupStore] = None,
 ) -> None:
     """Attach a ``poll`` tally to each group-poll record in *entries*.
 
     The tally derives from the group's full stored history — votes a
     filter left out of *entries* (read votes under ``--unread``, say)
     still count — so the history is re-read per group involved.
-    Entries are the copies :meth:`Inbox.list_messages` returns, so
-    attaching here never touches the stored records.
+    With a store, the history spans each group's verified rename
+    lineage, so a vote withdrawn under a successor id clears the
+    poll posted under its predecessor.  Entries are the copies
+    :meth:`Inbox.list_messages` returns, so attaching here never
+    touches the stored records.
     """
     group_ids = {
         str(entry.get("group"))
@@ -18711,10 +18717,21 @@ def _attach_group_poll_tallies(
     }
     if not group_ids:
         return
+    lineages = None
+    history_groups = sorted(group_ids)
+    if store is not None:
+        lineages = {
+            gid: store.lineage_for(gid) for gid in sorted(group_ids)
+        }
+        history_groups = sorted(
+            {gid for lineage in lineages.values() for gid in lineage}
+        )
     history = inbox.list_messages(
-        limit=None, group=sorted(group_ids), direction=None
+        limit=None, group=history_groups, direction=None
     )
-    attach_group_poll_tallies(history, own_hash=own_hash)
+    attach_group_poll_tallies(
+        history, own_hash=own_hash, lineages=lineages
+    )
     by_id = {
         (str(item.get("group")), str(item.get("id"))): item for item in history
     }
@@ -19354,7 +19371,10 @@ def cmd_messages(args: argparse.Namespace) -> int:
     # Votes and closes are not chat: they stay in the listing for
     # read-cursor purposes but are never printed as messages.
     _attach_group_poll_tallies(
-        inbox, entries, _own_destination_hash(config)
+        inbox,
+        entries,
+        _own_destination_hash(config),
+        GroupStore(config.groups_path),
     )
     _attach_dm_poll_tallies(
         inbox, entries, _own_destination_hash(config)
@@ -19580,7 +19600,9 @@ def cmd_messages_show(args: argparse.Namespace) -> int:
         )
     own_hash = _own_destination_hash(config)
     if is_group_poll(shown):
-        _attach_group_poll_tallies(inbox, [shown], own_hash)
+        _attach_group_poll_tallies(
+            inbox, [shown], own_hash, GroupStore(config.groups_path)
+        )
     elif is_dm_poll(shown):
         _attach_dm_poll_tallies(inbox, [shown], own_hash)
     saved_kind = "group" if shown.get("kind") == "group" else "peer"
@@ -19785,7 +19807,9 @@ def cmd_pinned(args: argparse.Namespace) -> int:
         print("No pinned messages.")
     else:
         own_hash = _own_destination_hash(config)
-        _attach_group_poll_tallies(inbox, shown, own_hash)
+        _attach_group_poll_tallies(
+            inbox, shown, own_hash, GroupStore(config.groups_path)
+        )
         _attach_dm_poll_tallies(inbox, shown, own_hash)
         for entry in shown:
             _print_message_entry(
@@ -20860,7 +20884,9 @@ def cmd_saved_messages(args: argparse.Namespace) -> int:
         # without this, a starred poll renders zero votes.
         records = [record for _, record in pairs if record is not None]
         _attach_dm_poll_tallies(inbox, records, own_hash)
-        _attach_group_poll_tallies(inbox, records, own_hash)
+        _attach_group_poll_tallies(
+            inbox, records, own_hash, GroupStore(config.groups_path)
+        )
         if channel_app is not None:
             _attach_channel_poll_tallies(
                 channel_app, records, own_hash, blocked=blocked

@@ -29,7 +29,7 @@ itself instead.
 
 from __future__ import annotations
 
-from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .protocol import (
     ProtocolError,
@@ -459,16 +459,30 @@ def attach_group_poll_tallies(
     messages: Sequence[Dict[str, Any]],
     *,
     own_hash: Optional[str] = None,
+    lineages: Optional[Mapping[str, Collection[str]]] = None,
 ) -> None:
     """Attach a ``poll`` tally to each group-poll record, in place.
 
     Vote, unvote and close records are left untouched — callers hide
     them from listings and render the tally on the poll instead.
+    ``lineages`` maps a group id to its verified rename lineage; a
+    poll's tally then counts votes, unvotes and closes recorded
+    under any id in its lineage, so a withdrawal sent after a rename
+    clears the vote in listings.  Without it each poll tallies only
+    its own group's records.  The caller must pass a history that
+    spans the lineages — records under a successor id are not in a
+    predecessor's history otherwise.
     """
     for record in messages:
         if is_group_poll(record):
+            lineage = None
+            if lineages is not None:
+                lineage = lineages.get(str(record.get("group") or ""))
             record["poll"] = group_poll_tally(
-                messages, record, own_hash=own_hash
+                messages,
+                record,
+                own_hash=own_hash,
+                conversation_ids=lineage,
             )
 
 

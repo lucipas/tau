@@ -281,6 +281,50 @@ def test_tally_tracks_own_unvote():
     assert tally["total"] == 0
 
 
+def test_attach_tallies_count_successor_unvote_through_lineage():
+    # A vote withdrawn under the successor id clears the poll posted
+    # under the predecessor — but only when the caller supplies the
+    # lineage; without it the display tally keeps the stale vote.
+    # A vote under an unrelated group id never counts, lineage or not.
+    successor = "34" * 16
+    other = "56" * 16
+    poll = _poll()
+    identity = poll_identity(poll, OWN)
+    assert identity is not None
+    vote = _vote(poll, BOB, 0, 1001.0, 2)
+    unvote = _record(
+        text="withdrew vote",
+        sender=BOB,
+        sent_at=1003.0,
+        seq=4,
+        group=successor,
+        poll_unvote={"author": identity[0], "sent_at": identity[1]},
+    )
+    stray = _record(
+        text="voted: Sunday",
+        sender=CAROL,
+        sent_at=1002.0,
+        seq=3,
+        group=other,
+        poll_vote={
+            "target": {"author": identity[0], "sent_at": identity[1]},
+            "option": 1,
+        },
+    )
+    history = [poll, vote, unvote, stray]
+    attach_group_poll_tallies(history, own_hash=OWN)
+    assert poll["poll"]["total"] == 1
+    assert poll["poll"]["counts"] == [1, 0]
+    attach_group_poll_tallies(
+        history,
+        own_hash=OWN,
+        lineages={GROUP: [successor, GROUP]},
+    )
+    assert poll["poll"]["total"] == 0
+    assert poll["poll"]["counts"] == [0, 0]
+    assert poll["poll"]["voters"] == []
+
+
 # --- DM polls: the same shape without the group ------------------------
 
 
