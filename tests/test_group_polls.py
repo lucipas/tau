@@ -10,6 +10,7 @@ from tau.group_polls import (
     group_poll_tally,
     is_dm_poll,
     is_dm_poll_close,
+    is_dm_poll_unvote,
     is_dm_poll_vote,
     is_group_poll,
     is_group_poll_close,
@@ -349,6 +350,19 @@ def _dm_close(poll, closer, sent_at, seq):
     )
 
 
+def _dm_unvote(poll, voter, sent_at, seq):
+    identity = poll_identity(poll, OWN)
+    assert identity is not None
+    return _dm_record(
+        text="withdrew vote",
+        sender=voter,
+        direction="in" if voter != OWN else "out",
+        sent_at=sent_at,
+        seq=seq,
+        poll_unvote={"author": identity[0], "sent_at": identity[1]},
+    )
+
+
 def test_dm_record_classification():
     poll = _dm_poll()
     assert is_dm_poll(poll)
@@ -361,6 +375,11 @@ def test_dm_record_classification():
     close = _dm_close(poll, ALICE, 1002.0, 3)
     assert is_dm_poll_close(close)
     assert not is_dm_poll(close)
+    unvote = _dm_unvote(poll, BOB, 1003.0, 4)
+    assert is_dm_poll_unvote(unvote)
+    assert not is_dm_poll_vote(unvote)
+    assert not is_dm_poll_close(unvote)
+    assert not is_dm_poll(unvote)
     assert not is_dm_poll(_dm_record(text="plain chat"))
     # A group poll is not a DM poll, and a DM poll is not a group poll.
     assert not is_dm_poll(_poll())
@@ -440,10 +459,92 @@ def test_dm_tally_tracks_own_vote():
     assert tally["counts"] == [0, 1]
 
 
+def test_dm_tally_unvote_withdraws_standing_vote():
+    poll = _dm_poll()
+    messages = [
+        poll,
+        _dm_vote(poll, BOB, 0, 1001.0, 2),
+        _dm_vote(poll, OWN, 1, 1002.0, 3),
+        _dm_unvote(poll, BOB, 1003.0, 4),  # Bob takes his vote back
+    ]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [0, 1]
+    assert tally["total"] == 1
+    assert [v["author"] for v in tally["voters"]] == [OWN]
+
+
+def test_dm_tally_unvote_then_vote_restores_vote():
+    poll = _dm_poll()
+    messages = [
+        poll,
+        _dm_vote(poll, BOB, 0, 1001.0, 2),
+        _dm_unvote(poll, BOB, 1002.0, 3),
+        _dm_vote(poll, BOB, 1, 1003.0, 4),  # Bob votes again
+    ]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [0, 1]
+    assert tally["total"] == 1
+
+
+def test_dm_tally_unvote_without_vote_changes_nothing():
+    poll = _dm_poll()
+    messages = [
+        poll,
+        _dm_vote(poll, BOB, 0, 1001.0, 2),
+        _dm_unvote(poll, OWN, 1002.0, 3),  # we never voted
+    ]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [1, 0]
+    assert tally["total"] == 1
+
+
+def test_dm_tally_unvote_after_close_is_ignored():
+    poll = _dm_poll()
+    messages = [
+        poll,
+        _dm_vote(poll, BOB, 0, 1001.0, 2),
+        _dm_close(poll, ALICE, 1002.0, 3),  # the author closes
+        _dm_unvote(poll, BOB, 1003.0, 4),  # after the close: ignored
+    ]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["closed"] is True
+    assert tally["counts"] == [1, 0]
+    assert tally["total"] == 1
+
+
+def test_dm_tally_unvote_targets_other_poll_ignored():
+    poll = _dm_poll()
+    other = _dm_poll(peer=CAROL, sent_at=2000.0, seq=10)
+    messages = [
+        poll,
+        other,
+        _dm_vote(poll, BOB, 0, 1001.0, 2),
+        _dm_unvote(other, BOB, 2001.0, 11),  # names the other poll
+    ]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [1, 0]
+    assert tally["total"] == 1
+
+
+def test_dm_tally_tracks_own_unvote():
+    poll = _dm_poll(sender=BOB, direction="in", peer=BOB)
+    messages = [
+        poll,
+        _dm_vote(poll, OWN, 1, 1001.0, 2),
+        _dm_unvote(poll, OWN, 1002.0, 3),
+    ]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["my_vote"] is None
+    assert tally["counts"] == [0, 0]
+    assert tally["total"] == 0
+
+
 def test_attach_dm_tallies_leaves_votes_untouched():
     poll = _dm_poll()
     vote = _dm_vote(poll, BOB, 0, 1001.0, 2)
-    messages = [poll, vote]
+    unvote = _dm_unvote(poll, BOB, 1002.0, 3)
+    messages = [poll, vote, unvote]
     attach_dm_poll_tallies(messages, own_hash=OWN)
-    assert messages[0]["poll"]["counts"] == [1, 0]
+    assert messages[0]["poll"]["counts"] == [0, 0]
     assert "poll" not in messages[1]
+    assert "poll" not in messages[2]

@@ -13,7 +13,8 @@ against every member's copy of the poll, whatever leg id each holds.
 
 A DM poll is the same shape without the group: the poll is a DM
 whose text is the question, a vote is a DM carrying ``poll_vote``,
-and a close is a DM carrying ``poll_close``; the identity is the
+a close is a DM carrying ``poll_close``, and an unvote is a DM
+carrying ``poll_unvote``; the identity is the
 poll author's destination hash and the send time, and the
 conversation is the peer instead of the group.  The tally below is
 shared — only the conversation key differs.
@@ -21,7 +22,7 @@ shared — only the conversation key differs.
 The tally is derived from stored messages, never stored: one
 standing vote per voter (the latest by send time, then arrival
 order), votes past the close are excluded, and only a close from the
-poll's own author closes it.  Vote and close records are not chat —
+poll's own author closes it.  Vote, unvote and close records are not chat —
 callers hide them from listings and render the tally on the poll
 itself instead.
 """
@@ -96,6 +97,17 @@ def is_dm_poll_close(record: Dict[str, Any]) -> bool:
         return False
     try:
         clean_group_poll_target(record.get("poll_close"))
+    except ProtocolError:
+        return False
+    return True
+
+
+def is_dm_poll_unvote(record: Dict[str, Any]) -> bool:
+    """True when *record* withdraws a vote on a DM poll."""
+    if record.get("kind") == "group":
+        return False
+    try:
+        clean_group_poll_target(record.get("poll_unvote"))
     except ProtocolError:
         return False
     return True
@@ -252,7 +264,7 @@ def _poll_tally(
     history — ``"group"`` for a group poll, ``"destination"`` (the
     peer) for a DM poll — and ``is_vote`` / ``is_close`` pick the
     vote and close records out of it, while ``is_unvote`` (group
-    polls only) picks the records that withdraw a vote.  Returns the
+    and DM polls) picks the records that withdraw a vote.  Returns the
     options, the vote count per option, the total number of voters,
     whether the poll is closed, and one voter record per standing
     vote — ``{"author", "name", "option", "voted_at"}``, newest vote
@@ -420,6 +432,7 @@ def dm_poll_tally(
         own_hash=own_hash,
         is_vote=is_dm_poll_vote,
         is_close=is_dm_poll_close,
+        is_unvote=is_dm_poll_unvote,
         conversation_field="destination",
     )
 
@@ -448,7 +461,7 @@ def attach_dm_poll_tallies(
 ) -> None:
     """Attach a ``poll`` tally to each DM-poll record, in place.
 
-    Vote and close records are left untouched — callers hide them
+    Vote, unvote and close records are left untouched — callers hide them
     from listings and render the tally on the poll instead.
     """
     for record in messages:

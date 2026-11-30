@@ -1202,6 +1202,7 @@ def test_dm_poll_roundtrip():
     assert parsed["poll_options"] == ["Saturday", "Sunday"]
     assert parsed["poll_vote"] is None
     assert parsed["poll_close"] is None
+    assert parsed["poll_unvote"] is None
 
 
 def test_dm_poll_vote_and_close_roundtrip():
@@ -1220,6 +1221,16 @@ def test_dm_poll_vote_and_close_roundtrip():
         poll_close=target,
     )
     assert parse_message(close_data)["poll_close"] == target
+    unvote_data = encode_message(
+        "withdrew vote",
+        message_id="e" * 32,
+        poll_unvote=target,
+    )
+    parsed = parse_message(unvote_data)
+    assert parsed["poll_unvote"] == target
+    assert parsed["poll_vote"] is None
+    assert parsed["poll_options"] is None
+    assert parsed["poll_close"] is None
 
 
 def test_dm_poll_rejects_two_poll_fields():
@@ -1227,6 +1238,15 @@ def test_dm_poll_rejects_two_poll_fields():
         encode_message(
             "which day?",
             poll_options=["Saturday", "Sunday"],
+            poll_vote={
+                "target": {"author": "ab" * 16, "sent_at": 1.0},
+                "option": 0,
+            },
+        )
+    with pytest.raises(ProtocolError):
+        encode_message(
+            "withdrew vote",
+            poll_unvote={"author": "ab" * 16, "sent_at": 1.0},
             poll_vote={
                 "target": {"author": "ab" * 16, "sent_at": 1.0},
                 "option": 0,
@@ -1267,6 +1287,7 @@ def test_dm_poll_parse_drops_contradictory_fields():
     assert parsed["poll_options"] is None
     assert parsed["poll_vote"] is None
     assert parsed["poll_close"] is None
+    assert parsed["poll_unvote"] is None
     assert parsed["text"] == "which day?"
 
 

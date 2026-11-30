@@ -459,6 +459,81 @@ def test_send_message_vote_carries_target_and_option(tmp_path, monkeypatch):
     assert stored[0]["leg_sent_at"] == parsed["sent_at"]
 
 
+def test_send_message_unvote_carries_poll_identity(tmp_path, monkeypatch):
+    node = make_node(tmp_path)
+    peer = make_peer()
+    node.registry.upsert(
+        peer.destination_hash, peer.public_key, name=peer.name, now=1.0
+    )
+    sent = {}
+
+    def fake_request(peer_arg, path, payload, timeout, deadline=None):
+        sent["payload"] = payload
+        return {"ok": True, "delivered": True}
+
+    monkeypatch.setattr(node, "_request", fake_request)
+    target = {"author": "ab" * 16, "sent_at": 1000.0}
+    node.send_message("alice", "withdrew vote", poll_unvote=target)
+    parsed = parse_message(sent["payload"])
+    assert parsed["poll_unvote"] == target
+    assert parsed["poll_vote"] is None
+    assert parsed["poll_close"] is None
+    stored = node.inbox.list_messages(direction="out")
+    assert stored[0]["poll_unvote"] == target
+    assert stored[0]["leg_sent_at"] == parsed["sent_at"]
+
+
+def test_send_message_rejects_unvote_with_vote(tmp_path):
+    node = make_node(tmp_path)
+    target = {"author": "ab" * 16, "sent_at": 1.0}
+    with pytest.raises(NodeError):
+        node.send_message(
+            "alice",
+            "withdrew vote",
+            poll_unvote=target,
+            poll_vote={"target": target, "option": 0},
+        )
+    with pytest.raises(NodeError):
+        node.send_message(
+            "alice", "withdrew vote", poll_unvote={"author": "zz", "sent_at": 1.0}
+        )
+
+
+def test_send_message_queues_unvote_for_offline_peer(tmp_path, monkeypatch):
+    node = make_node(tmp_path)
+    node.reticulum = object()  # started enough to queue
+    monkeypatch.setattr(node, "flush_outbox", lambda **kwargs: None)
+    peer = make_peer()
+    node.registry.upsert(
+        peer.destination_hash, peer.public_key, name=peer.name, now=1.0
+    )
+
+    def unreachable(*args, **kwargs):
+        raise NodeError("no path to peer")
+
+    monkeypatch.setattr(node, "_request", unreachable)
+    target = {"author": "ab" * 16, "sent_at": 1000.0}
+    response = node.send_message("alice", "withdrew vote", poll_unvote=target)
+
+    assert response["queued"] is True
+    entry = node.mailbox.get_outbox(response["id"])
+    assert entry is not None
+    assert entry.poll_unvote == target
+    # The retry re-sends the same unvote payload, and the sent record
+    # keeps the unvote and the shared wire time.
+    sent = {}
+
+    def reachable(peer_arg, path, payload, timeout, **kwargs):
+        sent["payload"] = payload
+        return {"ok": True, "delivered": True}
+
+    monkeypatch.setattr(node, "_request", reachable)
+    assert node._deliver_entry(peer, entry, 1.0) is True
+    assert parse_message(sent["payload"])["poll_unvote"] == target
+    stored = node.inbox.list_messages(direction="out")
+    assert stored and stored[0]["poll_unvote"] == target
+
+
 def test_send_message_queues_poll_for_offline_peer(tmp_path, monkeypatch):
     node = make_node(tmp_path)
     node.reticulum = object()  # started enough to queue
@@ -519,6 +594,30 @@ def test_incoming_dm_poll_stores_poll_fields(tmp_path):
     assert stored[0]["poll_options"] == ["Saturday", "Sunday"]
     assert stored[0].get("poll_vote") is None
     assert stored[0].get("poll_close") is None
+    assert stored[0].get("poll_unvote") is None
+
+
+def test_incoming_dm_unvote_stores_poll_unvote(tmp_path):
+    from tau.protocol import decode, encode_message
+
+    node, _, alice_identity, alice = _typing_node(tmp_path)
+    target = {"author": alice.hexhash, "sent_at": 1000.0}
+    response = node._handle_message(
+        "/tau/message",
+        encode_message(
+            "withdrew vote",
+            message_id="m-unvote",
+            poll_unvote=target,
+        ),
+        b"req-unvote",
+        alice_identity,
+        1002.0,
+    )
+    assert decode(response)["ok"] is True
+    stored = node.inbox.list_messages(peer=alice.hexhash)
+    assert len(stored) == 1
+    assert stored[0]["poll_unvote"] == target
+    assert stored[0].get("poll_vote") is None
 
 
 def test_send_message_rejects_invalid_location(tmp_path):

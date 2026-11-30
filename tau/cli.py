@@ -203,6 +203,7 @@ from .group_polls import (
     group_poll_tally,
     is_dm_poll,
     is_dm_poll_close,
+    is_dm_poll_unvote,
     is_dm_poll_vote,
     is_group_poll,
     is_group_poll_close,
@@ -1338,6 +1339,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="fail instead of queueing the vote when the peer is offline",
     )
     vote.set_defaults(func=cmd_vote)
+
+    unvote = subparsers.add_parser(
+        "unvote",
+        parents=[common],
+        help="withdraw your vote on a DM poll",
+    )
+    unvote.add_argument(
+        "--to",
+        required=True,
+        metavar="NAME|HASH",
+        help="peer name or destination hash",
+    )
+    unvote.add_argument(
+        "poll",
+        metavar="POLL",
+        help="poll message id or unique prefix (see `tau messages`)",
+    )
+    unvote.add_argument("--timeout", type=float, default=20.0, metavar="SECONDS")
+    unvote.add_argument(
+        "--no-queue",
+        action="store_true",
+        help="fail instead of queueing the unvote when the peer is offline",
+    )
+    unvote.set_defaults(func=cmd_unvote)
 
     close_poll = subparsers.add_parser(
         "close-poll",
@@ -11647,6 +11672,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             and not is_group_poll_unvote(entry)
             and not is_group_poll_close(entry)
             and not is_dm_poll_vote(entry)
+            and not is_dm_poll_unvote(entry)
             and not is_dm_poll_close(entry)
         ]
         # Poll questions render with their tally, like `tau messages`.
@@ -15987,6 +16013,7 @@ def _send_local_message(
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Send one DM on the running node, for the local send server.
 
@@ -16019,6 +16046,7 @@ def _send_local_message(
         poll_options=poll_options,
         poll_vote=poll_vote,
         poll_close=poll_close,
+        poll_unvote=poll_unvote,
     )
     result = _finalize_send_result(
         response, target=target, expires_at=expires_at, queued_before=queued_before
@@ -16409,6 +16437,7 @@ def _send_via_local_node(
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     node: Optional[TauNode] = None,
 ) -> List[Dict[str, Any]]:
     """One-shot send on a node this process starts and stops itself.
@@ -16468,6 +16497,7 @@ def _send_via_local_node(
                     poll_options=poll_options,
                     poll_vote=poll_vote,
                     poll_close=poll_close,
+                    poll_unvote=poll_unvote,
                 )
             except (NodeError, PeerError, MailboxError) as exc:
                 log.debug(
@@ -16533,6 +16563,7 @@ def _send_via_running_node(
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Send through the serving node on its local socket."""
     from .local_ipc import LocalIPCUnavailable
@@ -16568,6 +16599,7 @@ def _send_via_running_node(
                 poll_options=poll_options,
                 poll_vote=poll_vote,
                 poll_close=poll_close,
+                poll_unvote=poll_unvote,
             )
         except LocalIPCUnavailable as exc:
             raise NodeError(
@@ -19366,6 +19398,7 @@ def cmd_messages(args: argparse.Namespace) -> int:
             and not is_group_poll_unvote(entry)
             and not is_group_poll_close(entry)
             and not is_dm_poll_vote(entry)
+            and not is_dm_poll_unvote(entry)
             and not is_dm_poll_close(entry)
         ]
         for entry in printable:
@@ -23670,13 +23703,13 @@ def _group_poll_history(
 def _resolve_dm_poll(
     inbox: Inbox, ref: str, peer_hash: str
 ) -> Dict[str, Any]:
-    """Resolve ``tau vote`` / ``close-poll`` to one stored DM poll.
+    """Resolve ``tau vote`` / ``unvote`` / ``close-poll`` to one stored DM poll.
 
     Same scoping as :func:`_resolve_group_poll` but for a DM
     conversation: the reference (a message id or unique prefix, as
     shown by ``tau messages``) must match exactly one stored poll
-    record with this peer.  A vote or close record never resolves
-    — only the poll itself can be voted on or closed.
+    record with this peer.  A vote, unvote or close record never resolves
+    — only the poll itself can be voted on, unvoted, or closed.
     """
     ref = ref.strip()
     if not ref:
@@ -23718,10 +23751,11 @@ def _send_dm_poll_message(
     *,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Send one DM poll vote or close, like ``cmd_send``.
+    """Send one DM poll vote, unvote or close, like ``cmd_send``.
 
-    Votes and closes carry no expiry, schedule, quote, or wait —
+    Votes, unvotes and closes carry no expiry, schedule, quote, or wait —
     the same two routes as a plain DM send (the serving node, else
     a one-shot local node) with the poll payload attached.
     """
@@ -23736,6 +23770,7 @@ def _send_dm_poll_message(
             wait=0.0,
             poll_vote=poll_vote,
             poll_close=poll_close,
+            poll_unvote=poll_unvote,
         )
     else:
         results = _send_via_local_node(
@@ -23748,6 +23783,7 @@ def _send_dm_poll_message(
             wait=0.0,
             poll_vote=poll_vote,
             poll_close=poll_close,
+            poll_unvote=poll_unvote,
         )
     return {"results": results}
 
@@ -23757,7 +23793,7 @@ def _report_dm_poll_send(
     response: Dict[str, Any],
     summary: str,
 ) -> int:
-    """Report a DM poll vote/close send, like ``cmd_send`` does."""
+    """Report a DM poll vote/unvote/close send, like ``cmd_send`` does."""
     results = response.get("results") or []
     # A direct delivery keeps no "delivered" key — the single-recipient
     # send shape carries "ok" instead (see _finalize_send_result) — so
@@ -23850,6 +23886,62 @@ def cmd_vote(args: argparse.Namespace) -> int:
         f"voted for {options[index]!r} on {poll.get('text')!r}"
         f" with {name}"
     )
+    return _report_dm_poll_send(args, response, summary)
+
+
+def cmd_unvote(args: argparse.Namespace) -> int:
+    config = _make_config(args)
+    inbox = Inbox(config.inbox_path)
+    registry = PeerRegistry(config.peers_path)
+    try:
+        peer_hash = _resolve_inbox_peer(
+            inbox, registry, args.to, direction=None
+        )
+    except NodeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        poll = _resolve_dm_poll(inbox, args.poll, peer_hash)
+    except NodeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    history = _dm_poll_history(inbox, peer_hash)
+    own_hash = _own_destination_hash(config)
+    tally = dm_poll_tally(history, poll, own_hash=own_hash)
+    if tally["closed"]:
+        print("error: this poll is closed", file=sys.stderr)
+        return 2
+    if tally["my_vote"] is None:
+        print(
+            "error: you have no vote on this poll to withdraw",
+            file=sys.stderr,
+        )
+        return 2
+    identity = poll_identity(poll, own_hash)
+    if identity is None:
+        print(
+            "error: this poll has no usable identity;"
+            " it may predate polls or lack an identity",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        response = _send_dm_poll_message(
+            args,
+            config,
+            args.to,
+            "withdrew vote",
+            poll_unvote={
+                "author": identity[0],
+                "sent_at": identity[1],
+            },
+        )
+    except (NodeError, MailboxError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    peer = registry.get(peer_hash)
+    name = peer.display_name if peer is not None else short_hash(peer_hash)
+    summary = f"withdrew your vote on {poll.get('text')!r} with {name}"
     return _report_dm_poll_send(args, response, summary)
 
 
