@@ -12272,11 +12272,41 @@ def _register_channel_poll_close(
             file=sys.stderr,
         )
         return None
-    own_hash = _own_destination_hash(config)
-    if own_hash is None:
+    # The author is the returned message's author, not the identity
+    # file: a running node may have posted under an identity loaded
+    # before that file changed, and the sweep can only close a poll
+    # whose schedule names the identity that actually posted it.
+    author = message.get("author")
+    if not isinstance(author, str) or len(author) != 32:
         print(
-            "warning: could not schedule the poll close: this node has "
-            "no identity",
+            "warning: could not schedule the poll close: the send did "
+            "not report its author",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        bytes.fromhex(author)
+    except ValueError:
+        print(
+            "warning: could not schedule the poll close: the send did "
+            "not report its author",
+            file=sys.stderr,
+        )
+        return None
+    poll_hash = message.get("hash")
+    if not isinstance(poll_hash, str) or len(poll_hash) != 64:
+        print(
+            "warning: could not schedule the poll close: the send did "
+            "not report the poll's hash",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        bytes.fromhex(poll_hash)
+    except ValueError:
+        print(
+            "warning: could not schedule the poll close: the send did "
+            "not report the poll's hash",
             file=sys.stderr,
         )
         return None
@@ -12288,12 +12318,16 @@ def _register_channel_poll_close(
         return schedule_channel_poll_close(
             config.channel_poll_closes_path,
             channel,
-            own_hash.lower(),
+            author.lower(),
             float(created_at),
             close_at,
             allow_due=True,
+            poll_hash=poll_hash.lower(),
         )
-    except ChannelPollClosesError as exc:
+    except (ChannelPollClosesError, OSError) as exc:
+        # OSError covers the lock and the atomic write: the poll is
+        # already posted, so an unwritable schedule warns instead of
+        # failing the command.
         print(
             f"warning: could not schedule the poll close: {exc}",
             file=sys.stderr,

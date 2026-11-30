@@ -48,14 +48,31 @@ keeps retrying at the capped delay until it lands or is dropped,
 because a close that stops retrying would leave the poll open past
 its deadline.
 
+A failed publish must not leave its close behind: ``app.send``
+stores the close locally before ``app.publish`` sends it, and the
+tally reads stored messages — so a close that reached no member
+would read as a manual close on the next pass and drop the schedule
+without retrying.  The sweep therefore deletes a locally stored
+close whose publish failed (or raised) before keeping the schedule,
+so the next pass creates a fresh close and retries the delivery.
+
 A close for a poll whose record is gone still goes out from the
 schedule entry alone: the channel history can lose the poll (a local
 delete, or a prune), but the schedule entry is the durable state
-that names the poll — only a close already on record ends it.  There
-is no retract-marker check here, unlike the group closes: channels
-carry no mailbox retract markers, and a close record for a retracted
-poll is inert — vote and close records are hidden from listings and
-the tally only renders on a visible poll.
+that names the poll — only a close already on record, or a signed
+retraction of the poll, ends it.  The entry carries the poll's
+message hash for exactly that check: when the poll record is gone
+and a stored retract notice names that hash, the poll was retracted
+on purpose and the schedule is dropped instead of re-sent.  Entries
+scheduled before the hash was recorded carry no hash and cannot be
+checked this way; they still close from the entry alone.
+
+A pass acts on a snapshot of the schedule taken before its network
+sends, so a schedule it drops is only dropped when the stored entry
+is still the one the pass acted on: if the same poll was
+rescheduled while the pass ran, the old pass keeps the schedule
+(and counts it kept) instead of deleting the newer deadline — and
+never holds the schedule lock across a network call to do it.
 """
 
 from __future__ import annotations
@@ -154,6 +171,19 @@ def channel_poll_close_key(channel: str, author: str, sent_at: float) -> str:
     return f"{channel}:{author}:{sent_at!r}"
 
 
+def _clean_hash64(value: Any, what: str) -> str:
+    if not isinstance(value, str):
+        raise ChannelPollClosesError(f"not a {what}: {value!r}")
+    lowered = value.lower()
+    if len(lowered) != 64:
+        raise ChannelPollClosesError(f"not a {what}: {value!r}")
+    try:
+        bytes.fromhex(lowered)
+    except ValueError as exc:
+        raise ChannelPollClosesError(f"not a {what}: {value!r}") from exc
+    return lowered
+
+
 def _clean_entry(value: Any) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ChannelPollClosesError("a channel poll close must be an object")
@@ -161,12 +191,19 @@ def _clean_entry(value: Any) -> Dict[str, Any]:
     author = _clean_hex32(value.get("author"), "author hash")
     sent_at = _clean_time(value.get("sent_at"), "poll send time")
     close_at = _clean_time(value.get("close_at"), "close time")
-    return {
+    entry: Dict[str, Any] = {
         "channel": channel,
         "author": author,
         "sent_at": sent_at,
         "close_at": close_at,
     }
+    # The poll's message hash is auxiliary, not part of the key:
+    # entries scheduled before it was recorded carry none, and a
+    # schedule still fires without it — it only enables the
+    # retraction check when the poll record itself is gone.
+    if value.get("hash") is not None:
+        entry["hash"] = _clean_hash64(value.get("hash"), "poll hash")
+    return entry
 
 
 def _backoff_key(path: Union[str, Path], key: str) -> Tuple[str, str]:
@@ -294,6 +331,7 @@ def schedule_channel_poll_close(
     *,
     now: Optional[float] = None,
     allow_due: bool = False,
+    poll_hash: Optional[str] = None,
 ) -> float:
     """Schedule the close of one channel poll at *close_at*; returns it.
 
@@ -303,16 +341,19 @@ def schedule_channel_poll_close(
     *allow_due* is set, which the publish path uses for a close whose
     deadline came due while the poll was going out: the sweep then
     closes it.  A fresh schedule clears any retry backoff from an
-    earlier one.
+    earlier one.  *poll_hash* records the poll's message hash so the
+    sweep can tell a retracted poll from a merely pruned one; it is
+    optional, for schedules made before it was recorded.
     """
-    entry = _clean_entry(
-        {
-            "channel": channel,
-            "author": author,
-            "sent_at": sent_at,
-            "close_at": close_at,
-        }
-    )
+    raw_entry: Dict[str, Any] = {
+        "channel": channel,
+        "author": author,
+        "sent_at": sent_at,
+        "close_at": close_at,
+    }
+    if poll_hash is not None:
+        raw_entry["hash"] = poll_hash
+    entry = _clean_entry(raw_entry)
     key = channel_poll_close_key(
         entry["channel"], entry["author"], entry["sent_at"]
     )
@@ -341,6 +382,32 @@ def drop_channel_poll_close(
     with channel_poll_closes_lock(path):
         closes = load_channel_poll_closes(path)
         if key not in closes:
+            return False
+        del closes[key]
+        save_channel_poll_closes(path, closes)
+    _clear_close_backoff(path, key)
+    return True
+
+
+def drop_channel_poll_close_if_unchanged(
+    path: Union[str, Path], entry: Dict[str, Any]
+) -> bool:
+    """Drop the scheduled close for *entry*, but only when unchanged.
+
+    The sweep acts on a snapshot taken before its network sends: if
+    the same poll was rescheduled while a pass ran, a key-only drop
+    would delete the newer deadline.  Comparing the whole stored
+    entry under the lock keeps an old pass from deleting a
+    replacement — without holding the lock across a network call.
+    True when the entry was dropped, False when it changed (or is
+    gone) and was left alone.
+    """
+    key = channel_poll_close_key(
+        entry["channel"], entry["author"], entry["sent_at"]
+    )
+    with channel_poll_closes_lock(path):
+        closes = load_channel_poll_closes(path)
+        if closes.get(key) != entry:
             return False
         del closes[key]
         save_channel_poll_closes(path, closes)
@@ -421,6 +488,66 @@ def _has_close_record(
     return False
 
 
+def _poll_retracted(app: Any, entry: Dict[str, Any]) -> bool:
+    """True when a stored retract notice names this poll's message hash.
+
+    Only the poll's author can retract it, so the notice must name
+    both the hash and the author.  Entries without a recorded hash
+    cannot be checked this way and are never retracted here — the
+    caller falls back to closing from the entry alone.
+    """
+    poll_hash = entry.get("hash")
+    if not isinstance(poll_hash, str) or not poll_hash:
+        return False
+    # Lazy import: this module stays importable without the channel
+    # stack (and its Reticulum import).
+    from .channels import MAX_FEED_RETRACTIONS
+
+    try:
+        notices = app.retractions(entry["channel"], limit=MAX_FEED_RETRACTIONS)
+    except Exception:  # noqa: BLE001 - an unreadable list retries
+        log.warning(
+            "Could not read retract notices for %s; keeping the close queued",
+            entry["channel"],
+            exc_info=True,
+        )
+        return False
+    for notice in notices or []:
+        if not isinstance(notice, dict):
+            continue
+        if notice.get("hash") != poll_hash:
+            continue
+        author = notice.get("author")
+        if isinstance(author, str) and author.lower() == entry["author"]:
+            return True
+    return False
+
+
+def _drop_local_close(app: Any, message: Dict[str, Any]) -> None:
+    """Drop a locally stored close whose publish did not land.
+
+    Best-effort: ``app.send`` stores the close before ``app.publish``
+    sends it, and the tally reads stored messages — so a close that
+    reached no member would read as a manual close on the next pass
+    and drop the schedule without retrying.  Deleting the stored
+    copy makes the next pass create a fresh close and retry.  A
+    delete failure is logged and the schedule is kept anyway, so the
+    next pass may drop it instead of retrying — the warning names
+    the poll.
+    """
+    digest = message.get("hash") if isinstance(message, dict) else None
+    if not isinstance(digest, str) or not digest:
+        return
+    try:
+        app.delete_message(digest)
+    except Exception:  # noqa: BLE001 - best effort; sweep logs
+        log.warning(
+            "Could not drop an unpublished channel poll close %s",
+            digest,
+            exc_info=True,
+        )
+
+
 def _send_close(app: Any, entry: Dict[str, Any]) -> str:
     """Send the close to the channel; ``"closed"``, ``"dropped"`` or ``"kept"``.
 
@@ -450,13 +577,22 @@ def _send_close(app: Any, entry: Dict[str, Any]) -> str:
         if "not a member" in str(exc):
             return "dropped"
         return "kept"
-    result = app.publish(message)
+    try:
+        result = app.publish(message)
+    except Exception:
+        # The close is stored locally but went nowhere: drop the
+        # stored copy before the caller keeps the schedule, or the
+        # tally reads it as a manual close on the next pass and the
+        # schedule is dropped without another delivery attempt.
+        _drop_local_close(app, message)
+        raise
     if not isinstance(result, dict):
         return "closed"
     errors = result.get("errors") or []
     delivered = result.get("delivered") or 0
     if delivered > 0 or not errors:
         return "closed"
+    _drop_local_close(app, message)
     return "kept"
 
 
@@ -479,18 +615,21 @@ def close_due_channel_polls(
     is dropped, not retried.  A poll whose stored record is gone
     still closes: a local delete or prune removes it, but the
     schedule entry is the durable state that names the poll — only a
-    close already on record ends it — otherwise the close still goes
-    out from the entry alone.  A close that reached no member keeps
-    its schedule — the next pass re-sends it — but not on the very
-    next pass: each failed attempt backs off (30s, 60s, 120s, ... up
-    to 30 minutes), and the close is skipped until its next attempt
-    time.  The backoff is a spacing, not a give-up: the close keeps
-    retrying at the capped delay until it lands or is dropped, like
-    the Tan closes this mirrors.  A close cut short by the pass
-    budget or stop is not a failure: it carries no backoff, so the
-    next pass retries it straight away.  A corrupt schedule file
-    logs a warning and closes nothing, so one bad file cannot stall
-    the mail loop that calls this.
+    close already on record, or a signed retraction of the poll,
+    ends it — otherwise the close still goes out from the entry
+    alone.  A close that reached no member keeps its schedule — the
+    next pass re-sends it — but not on the very next pass: each
+    failed attempt backs off (30s, 60s, 120s, ... up to 30 minutes),
+    and the close is skipped until its next attempt time.  The
+    backoff is a spacing, not a give-up: the close keeps retrying at
+    the capped delay until it lands or is dropped, like the Tan
+    closes this mirrors.  A close cut short by the pass budget or
+    stop is not a failure: it carries no backoff, so the next pass
+    retries it straight away.  A schedule is only dropped while the
+    stored entry still matches the one this pass acted on: a poll
+    rescheduled mid-pass keeps its newer deadline for a later pass.
+    A corrupt schedule file logs a warning and closes nothing, so
+    one bad file cannot stall the mail loop that calls this.
 
     Returns ``{"closed": n, "dropped": m, "kept": k}``.
     """
@@ -538,29 +677,45 @@ def close_due_channel_polls(
                 "Dropping scheduled channel poll close for %s: not our poll",
                 key,
             )
-            drop_channel_poll_close(
-                path, entry["channel"], entry["author"], entry["sent_at"]
-            )
-            dropped += 1
+            if drop_channel_poll_close_if_unchanged(path, entry):
+                dropped += 1
+            else:
+                # Rescheduled while this pass ran: the newer entry
+                # stays for a later pass to judge.
+                kept += 1
             continue
         if poll is None:
             # The poll record is gone from this node's history — but
             # that is not the poll being gone.  A local delete or
             # prune removes it, but the schedule entry is the durable
             # state: it names the poll and proves it went out from
-            # here.  Only a close already on record ends it —
-            # otherwise the close still goes out from the entry
-            # alone.
+            # here.  Only a close already on record, or a signed
+            # retraction, ends it — otherwise the close still goes
+            # out from the entry alone.
             if _has_close_record(history, entry):
                 log.info(
                     "Dropping scheduled channel poll close for %s: poll is "
                     "already closed",
                     key,
                 )
-                drop_channel_poll_close(
-                    path, entry["channel"], entry["author"], entry["sent_at"]
+                if drop_channel_poll_close_if_unchanged(path, entry):
+                    dropped += 1
+                else:
+                    kept += 1
+                continue
+            if _poll_retracted(app, entry):
+                # A signed retraction is the durable record that the
+                # poll is gone on purpose — as opposed to a local
+                # delete or prune, which leave no marker.
+                log.info(
+                    "Dropping scheduled channel poll close for %s: poll was "
+                    "retracted",
+                    key,
                 )
-                dropped += 1
+                if drop_channel_poll_close_if_unchanged(path, entry):
+                    dropped += 1
+                else:
+                    kept += 1
                 continue
         elif channel_poll_tally(history, poll, own_hash=own_hash)["closed"]:
             # A manual close made before the deadline: the poll is
@@ -570,10 +725,10 @@ def close_due_channel_polls(
                 "already closed",
                 key,
             )
-            drop_channel_poll_close(
-                path, entry["channel"], entry["author"], entry["sent_at"]
-            )
-            dropped += 1
+            if drop_channel_poll_close_if_unchanged(path, entry):
+                dropped += 1
+            else:
+                kept += 1
             continue
         try:
             outcome = _send_close(app, entry)
@@ -595,9 +750,12 @@ def close_due_channel_polls(
             _record_close_failure(path, key, at)
             kept += 1
             continue
-        drop_channel_poll_close(
-            path, entry["channel"], entry["author"], entry["sent_at"]
-        )
+        if not drop_channel_poll_close_if_unchanged(path, entry):
+            # Rescheduled while this pass ran: the close went out
+            # (or was terminal), but the newer deadline stays for a
+            # later pass — which will see the poll closed and drop it.
+            kept += 1
+            continue
         if outcome == "closed":
             closed += 1
         else:
@@ -611,6 +769,7 @@ __all__ = [
     "ChannelPollClosesError",
     "close_due_channel_polls",
     "drop_channel_poll_close",
+    "drop_channel_poll_close_if_unchanged",
     "due_channel_poll_closes",
     "channel_poll_close_key",
     "load_channel_poll_closes",

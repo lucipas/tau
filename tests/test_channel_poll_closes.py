@@ -59,8 +59,9 @@ def _close_record(*, author=OWN_HASH, sent_at=1000.0):
 class _FakeApp:
     """A channel app stub: stored history, a canned publish."""
 
-    def __init__(self, history=None, *, publish_result=None):
+    def __init__(self, history=None, *, publish_result=None, retractions=None):
         self._history = list(history or [])
+        self._retractions = list(retractions or [])
         self.publish_result = (
             {"delivered": 1, "peers": 1, "errors": []}
             if publish_result is None
@@ -69,9 +70,16 @@ class _FakeApp:
         self.send_calls = []
         self.send_error = None
         self.publish_calls = []
+        self.publish_error = None
+        self.deleted = []
 
     def all_history(self, channel):
         return [r for r in self._history if r.get("channel") == channel]
+
+    def retractions(self, channel, *, limit=50):
+        return [
+            r for r in self._retractions if r.get("channel") == channel
+        ][:limit]
 
     def send(self, channel, text, **kwargs):
         self.send_calls.append((channel, text, kwargs))
@@ -88,7 +96,13 @@ class _FakeApp:
 
     def publish(self, message):
         self.publish_calls.append(message)
+        if self.publish_error is not None:
+            raise self.publish_error
         return dict(self.publish_result)
+
+    def delete_message(self, message_hash):
+        self.deleted.append(message_hash)
+        return True
 
 
 class _FakeNode:
@@ -540,3 +554,195 @@ def test_max_close_after_is_the_seven_day_horizon():
 
 def test_close_pass_budget_is_shared_with_tan_closes():
     assert CLOSE_PASS_BUDGET_SECONDS == 20.0
+
+
+def test_schedule_round_trip_keeps_the_poll_hash(tmp_path):
+    path = tmp_path / "channel-poll-closes.json"
+    schedule_channel_poll_close(
+        path, CHANNEL, OWN_HASH, 1000.0, 5000.0, now=1000.0, poll_hash="f" * 64
+    )
+    assert load_channel_poll_closes(path) == {
+        _key(): {
+            "channel": CHANNEL,
+            "author": OWN_HASH,
+            "sent_at": 1000.0,
+            "close_at": 5000.0,
+            "hash": "f" * 64,
+        }
+    }
+
+
+def test_schedule_refuses_a_bad_poll_hash(tmp_path):
+    path = tmp_path / "channel-poll-closes.json"
+    with pytest.raises(ChannelPollClosesError, match="not a poll hash"):
+        schedule_channel_poll_close(
+            path, CHANNEL, OWN_HASH, 1000.0, 5000.0, now=1000.0, poll_hash="short"
+        )
+    assert load_channel_poll_closes(path) == {}
+
+
+def test_failed_publish_deletes_the_stored_close_and_retries(tmp_path):
+    # The close is stored locally before it is published, and the
+    # tally reads stored messages: a close that reached no member
+    # would read as a manual close on the next pass and drop the
+    # schedule without another delivery attempt.  The sweep must
+    # delete the unpublished close so the retry creates a fresh one.
+    path = tmp_path / "channel-poll-closes.json"
+    schedule_channel_poll_close(path, CHANNEL, OWN_HASH, 1000.0, 2000.0, now=1000.0)
+    node = _FakeNode(
+        tmp_path,
+        app=_FakeApp(
+            publish_result={
+                "delivered": 0,
+                "peers": 1,
+                "errors": [{"peer": OTHER_HASH, "error": "no path"}],
+            }
+        ),
+    )
+    _seed_poll(node)
+
+    result = close_due_channel_polls(path, node, node.channel_app, now=2500.0)
+    assert result == {"closed": 0, "dropped": 0, "kept": 1}
+    assert node.channel_app.deleted == ["m" * 32]
+    assert load_channel_poll_closes(path) != {}
+
+    # The retry finds the poll still open — the deleted close is not
+    # on record — and sends a fresh close.
+    node.channel_app.publish_result = {"delivered": 1, "peers": 1, "errors": []}
+    result = close_due_channel_polls(path, node, node.channel_app, now=2530.0)
+    assert result == {"closed": 1, "dropped": 0, "kept": 0}
+    assert len(node.channel_app.send_calls) == 2
+    assert load_channel_poll_closes(path) == {}
+
+
+def test_publish_error_deletes_the_stored_close_and_keeps_the_schedule(tmp_path):
+    path = tmp_path / "channel-poll-closes.json"
+    schedule_channel_poll_close(path, CHANNEL, OWN_HASH, 1000.0, 2000.0, now=1000.0)
+    node = _FakeNode(tmp_path)
+    _seed_poll(node)
+    node.channel_app.publish_error = RuntimeError("reticulum is down")
+
+    result = close_due_channel_polls(path, node, node.channel_app, now=2500.0)
+    assert result == {"closed": 0, "dropped": 0, "kept": 1}
+    assert node.channel_app.deleted == ["m" * 32]
+    assert load_channel_poll_closes(path) != {}
+
+
+def test_close_due_channel_polls_drops_a_retracted_poll(tmp_path):
+    # The poll record is gone and a stored retract notice names its
+    # hash: the author retracted the poll on purpose, so the schedule
+    # is dropped instead of re-sent.
+    path = tmp_path / "channel-poll-closes.json"
+    schedule_channel_poll_close(
+        path, CHANNEL, OWN_HASH, 1000.0, 2000.0, now=1000.0, poll_hash="f" * 64
+    )
+    node = _FakeNode(
+        tmp_path,
+        app=_FakeApp(
+            retractions=[
+                {
+                    "hash": "f" * 64,
+                    "channel": CHANNEL,
+                    "author": OWN_HASH,
+                    "created_at": 1500.0,
+                }
+            ]
+        ),
+    )  # no poll seeded: the retract removed it
+
+    result = close_due_channel_polls(path, node, node.channel_app, now=2500.0)
+    assert result == {"closed": 0, "dropped": 1, "kept": 0}
+    assert node.channel_app.send_calls == []
+    assert load_channel_poll_closes(path) == {}
+
+
+def test_close_due_channel_polls_ignores_a_retraction_for_another_poll(tmp_path):
+    path = tmp_path / "channel-poll-closes.json"
+    schedule_channel_poll_close(
+        path, CHANNEL, OWN_HASH, 1000.0, 2000.0, now=1000.0, poll_hash="f" * 64
+    )
+    node = _FakeNode(
+        tmp_path,
+        app=_FakeApp(
+            retractions=[
+                {
+                    "hash": "e" * 64,
+                    "channel": CHANNEL,
+                    "author": OWN_HASH,
+                    "created_at": 1500.0,
+                }
+            ]
+        ),
+    )  # no poll seeded
+
+    result = close_due_channel_polls(path, node, node.channel_app, now=2500.0)
+    assert result == {"closed": 1, "dropped": 0, "kept": 0}
+    assert len(node.channel_app.send_calls) == 1
+    assert load_channel_poll_closes(path) == {}
+
+
+def test_close_due_channel_polls_sends_when_the_poll_hash_was_never_recorded(
+    tmp_path,
+):
+    # Entries scheduled before the hash was recorded cannot be
+    # matched to a retract notice: the close still goes out from the
+    # entry alone, as for a locally deleted or pruned poll.
+    path = tmp_path / "channel-poll-closes.json"
+    schedule_channel_poll_close(path, CHANNEL, OWN_HASH, 1000.0, 2000.0, now=1000.0)
+    node = _FakeNode(
+        tmp_path,
+        app=_FakeApp(
+            retractions=[
+                {
+                    "hash": "f" * 64,
+                    "channel": CHANNEL,
+                    "author": OWN_HASH,
+                    "created_at": 1500.0,
+                }
+            ]
+        ),
+    )  # no poll seeded
+
+    result = close_due_channel_polls(path, node, node.channel_app, now=2500.0)
+    assert result == {"closed": 1, "dropped": 0, "kept": 0}
+    assert len(node.channel_app.send_calls) == 1
+    assert load_channel_poll_closes(path) == {}
+
+
+def test_reschedule_mid_pass_keeps_the_newer_deadline(tmp_path):
+    path = tmp_path / "channel-poll-closes.json"
+    schedule_channel_poll_close(path, CHANNEL, OWN_HASH, 1000.0, 2000.0, now=1000.0)
+    node = _FakeNode(tmp_path)
+    _seed_poll(node)
+    app = node.channel_app
+    real_publish = app.publish
+
+    def publish_and_reschedule(message):
+        # The same poll is rescheduled while this pass runs: the old
+        # pass must not delete the newer deadline.
+        schedule_channel_poll_close(
+            path, CHANNEL, OWN_HASH, 1000.0, 9000.0, now=2500.0
+        )
+        return real_publish(message)
+
+    app.publish = publish_and_reschedule
+
+    result = close_due_channel_polls(path, node, app, now=2500.0)
+    assert result == {"closed": 0, "dropped": 0, "kept": 1}
+    assert load_channel_poll_closes(path)[_key()]["close_at"] == 9000.0
+
+
+def test_drop_if_unchanged_only_drops_the_matching_entry(tmp_path):
+    from tau.channel_poll_closes import drop_channel_poll_close_if_unchanged
+
+    path = tmp_path / "channel-poll-closes.json"
+    schedule_channel_poll_close(path, CHANNEL, OWN_HASH, 1000.0, 2000.0, now=1000.0)
+    stored = load_channel_poll_closes(path)[_key()]
+
+    tampered = {**stored, "close_at": 9000.0}
+    assert drop_channel_poll_close_if_unchanged(path, tampered) is False
+    assert load_channel_poll_closes(path) == {_key(): stored}
+
+    assert drop_channel_poll_close_if_unchanged(path, stored) is True
+    assert load_channel_poll_closes(path) == {}
+    assert drop_channel_poll_close_if_unchanged(path, stored) is False
