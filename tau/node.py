@@ -3622,6 +3622,83 @@ class TauNode:
         retired["retired_poll_close"] = True
         return retired
 
+    def _accept_retired_group_poll_unvote(
+        self,
+        sender_hash: str,
+        group: Dict[str, Any],
+        poll_unvote: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Accept a queued vote withdrawal for a retained retired group.
+
+        A rename or roster change retires the poll's group id, so an
+        unvote the author's sweep sends under it — a leg queued
+        before the retirement — is refused by members that already
+        processed the successor: their ``groups.record`` will not
+        re-pin the retired id, and the sender then drops the leg as
+        terminal, leaving the member's vote standing.  An unvote is
+        narrow enough to take on its own, like a close (see
+        :meth:`_accept_retired_group_poll_close`): it carries no post,
+        pin or vote, only the poll it withdraws from, and the tally
+        takes only the voter's own withdrawal — so this path validates
+        the sender and the original roster against the retained
+        retired record and returns that record for the unvote to be
+        stored under, without restoring the group (a later ordinary
+        message for the retired id is still refused) and without
+        accepting anything but an unvote.  Unlike a close, the sender
+        need not be the poll's author — any roster member may
+        withdraw their own vote — but the sender must be on the
+        retired roster with this node, and the carried roster must be
+        the retained one: the id derivation (or the attestation, for
+        a secret group) already bound the carried roster to the id
+        before this runs, and the record comparison pins it to the
+        exact roster this node retired.  A group this node left, or a
+        retired id whose record was evicted from the capped retained
+        cache, stays refused.
+
+        The unvote must also name a genuine poll: a stored group poll
+        in this group's history by the target's author with the
+        target's send time (see :meth:`_has_retired_group_poll`).
+        The target alone proves nothing — a member removed from the
+        successor can mint distinct targets forever, and every
+        accepted unvote consumes a slot in the capped received
+        history.  When no such poll is on record yet the unvote is
+        deferred, not discarded: the returned record carries
+        ``retired_poll_unvote_deferred`` instead of
+        ``retired_poll_unvote``, and the handlers answer transiently
+        (see :meth:`_handle_group_message` /
+        :meth:`_deliver_collected`), so the sender retries once the
+        poll arrives — an unvote can outrun its poll — and nothing is
+        stored meanwhile.
+        """
+        try:
+            target = clean_group_poll_target(poll_unvote)
+        except ProtocolError:
+            return None
+        group_id = group.get("id") or ""
+        retired = self._matching_retired_group(sender_hash, group)
+        if retired is None:
+            return None
+        if not self._has_retired_group_poll(
+            group_id, target["author"], target
+        ):
+            # No genuine poll by the target's author on record yet:
+            # the unvote may have outrun its poll, so defer it
+            # instead of discarding it — but store nothing, so a
+            # fabricated unvote cannot flood the capped received
+            # history.  The deferred marker tells both receipt paths
+            # to answer transiently, so the sender retries once the
+            # poll arrives (see _handle_group_message /
+            # _deliver_collected).
+            retired["retired_poll_unvote_deferred"] = True
+            return retired
+        # Transient marker on the returned copy (get_retired hands out
+        # a fresh dict, so this never persists): the handlers rewrite
+        # an unvote accepted this way to the canonical unvote, so a
+        # removed member cannot smuggle a post in under the retired
+        # id — see _handle_group_message / _deliver_collected.
+        retired["retired_poll_unvote"] = True
+        return retired
+
     def _accept_group_message(
         self,
         sender_hash: str,
@@ -3631,6 +3708,7 @@ class TauNode:
         topic_sent_at: Optional[float] = None,
         announcements_sent_at: Optional[float] = None,
         poll_close: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         poll_options: Optional[Any] = None,
         held_stored_at: Optional[float] = None,
         held_by: Optional[str] = None,
@@ -3672,6 +3750,15 @@ class TauNode:
         returned record then carries ``retired_poll_close_deferred``
         and the handlers answer transiently, so the sender retries
         once the poll arrives.
+        ``poll_unvote`` is the message's poll-unvote target, when it
+        carries one: an unvote for a retained retired group is
+        accepted on its own narrow path (see
+        :meth:`_accept_retired_group_poll_unvote`) instead of being
+        refused with the retired id — except an unvote naming no poll
+        on record yet, which is deferred instead of stored, like a
+        close: the returned record then carries
+        ``retired_poll_unvote_deferred`` and the handlers answer
+        transiently, so the sender retries once the poll arrives.
         ``poll_options`` is the message's poll options, when it
         carries any, with ``held_stored_at`` / ``held_by`` the relay
         proof for them: when the ordinary pin refuses the message
@@ -3733,6 +3820,14 @@ class TauNode:
             # on its own (see _accept_retired_group_poll_close).
             return self._accept_retired_group_poll_close(
                 sender_hash, group, poll_close
+            )
+        if poll_unvote is not None:
+            # An unvote for a retired group id: the roster was retired
+            # by a rename or roster change, so the ordinary pin
+            # refuses it — but a withdrawal is narrow enough to take
+            # on its own (see _accept_retired_group_poll_unvote).
+            return self._accept_retired_group_poll_unvote(
+                sender_hash, group, poll_unvote
             )
         if poll_options is not None:
             # A poll for a retired group id: the roster was retired
@@ -3841,6 +3936,7 @@ class TauNode:
             topic_sent_at=message.get("group_topic_sent_at"),
             announcements_sent_at=message.get("group_announcements_sent_at"),
             poll_close=message.get("poll_close"),
+            poll_unvote=message.get("poll_unvote"),
             poll_options=message.get("poll_options"),
         )
         if group is None:
@@ -3888,6 +3984,39 @@ class TauNode:
             message["poll_options"] = None
             message["poll_vote"] = None
             message["poll_unvote"] = None
+            message["location"] = None
+            message["contact"] = None
+            message["beacon"] = None
+            message["in_reply_to"] = None
+            message["edited_at"] = None
+        if group.get("retired_poll_unvote_deferred"):
+            # The unvote names no poll this node has seen yet: answer
+            # transiently instead of storing it, exactly like a
+            # deferred close — the sender retries once the poll
+            # arrives, and a fabricated unvote never consumes a slot
+            # in the capped history.  Nothing is stored and the id is
+            # not marked seen, so a re-sent unvote is re-evaluated,
+            # not answered duplicate.
+            log.info(
+                "Deferring retired-group poll unvote from %s: its poll "
+                "has not arrived yet",
+                caller_hash[:8] if caller_hash else "anonymous",
+            )
+            return response_error(
+                "storage_failed",
+                "group poll has not arrived yet",
+            )
+        if group.get("retired_poll_unvote"):
+            # An unvote accepted under a retired id must not smuggle a
+            # post either: rewrite it to the canonical unvote and drop
+            # any poll or vote riding with it, so a smuggled post
+            # cannot render.  The tally reads poll_unvote, never this
+            # text, so the withdrawal still counts.
+            message["text"] = self._announcements_vote_text(
+                group["id"], None, message.get("poll_unvote"), None
+            )
+            message["poll_options"] = None
+            message["poll_vote"] = None
             message["location"] = None
             message["contact"] = None
             message["beacon"] = None
@@ -10919,6 +11048,7 @@ class TauNode:
                 topic_sent_at=group.get("topic_sent_at"),
                 announcements_sent_at=group.get("announcements_sent_at"),
                 poll_close=message.get("poll_close"),
+                poll_unvote=message.get("poll_unvote"),
                 poll_options=message.get("poll_options"),
                 held_stored_at=held_stored_at,
                 held_by=held_by,
@@ -10956,6 +11086,36 @@ class TauNode:
                 message["poll_options"] = None
                 message["poll_vote"] = None
                 message["poll_unvote"] = None
+                message["location"] = None
+                message["contact"] = None
+                message["beacon"] = None
+                message["in_reply_to"] = None
+                message["edited_at"] = None
+            if pinned.get("retired_poll_unvote_deferred"):
+                # Same as the live path, but a relayed delivery
+                # defers by raising: returning False would ack the
+                # envelope and let the holder drop the only copy of
+                # an unvote its poll may still validate (see
+                # DeliveryDeferredError).
+                log.info(
+                    "Deferring relayed retired-group poll unvote from "
+                    "%s: its poll has not arrived yet for group %s",
+                    sender[:8] if sender else "unknown",
+                    pinned.get("name"),
+                )
+                raise DeliveryDeferredError(
+                    "group poll has not arrived yet"
+                )
+            if pinned.get("retired_poll_unvote"):
+                # Same as the live path: an unvote accepted under a
+                # retired id must not smuggle a post — rewrite it to
+                # the canonical unvote and drop any poll or vote
+                # riding with it.
+                message["text"] = self._announcements_vote_text(
+                    pinned["id"], None, message.get("poll_unvote"), None
+                )
+                message["poll_options"] = None
+                message["poll_vote"] = None
                 message["location"] = None
                 message["contact"] = None
                 message["beacon"] = None
@@ -14870,6 +15030,7 @@ class TauNode:
                             edited_at=float(payload["sent_at"]),
                             poll_options=entry.poll_options,
                             poll_vote=entry.poll_vote,
+                            poll_unvote=entry.poll_unvote,
                             poll_close=entry.poll_close,
                         )
                         requeued.append(entry.id)
@@ -14905,6 +15066,7 @@ class TauNode:
                                     edited_at=entry.edited_at,
                                     poll_options=entry.poll_options,
                                     poll_vote=entry.poll_vote,
+                                    poll_unvote=entry.poll_unvote,
                                     poll_close=entry.poll_close,
                                 )
                             except MailboxError:

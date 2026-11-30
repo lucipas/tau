@@ -2782,6 +2782,76 @@ def test_inbound_group_message_keeps_group_fields(bridge):
     assert "group" not in feed["messages"][1]
 
 
+def test_api_messages_group_unvote_keeps_its_marker(bridge, node):
+    # The feed item for an unvote-only record gets its marker from the
+    # inbox record, like a vote does: the console entry itself carries
+    # no poll fields, so the lookup must not skip unvote-only records.
+    group_id = "aa" * 16
+    node.inbox.append(
+        {
+            "from": "alice",
+            "destination": "ef" * 16,
+            "text": "which day?",
+            "sent_at": 100.0,
+            "received_at": 100.0,
+            "id": "p" * 32,
+            "kind": "group",
+            "group": group_id,
+            "group_name": "weekend",
+            "direction": "in",
+            "poll_options": ["Saturday", "Sunday"],
+        }
+    )
+    node.inbox.append(
+        {
+            "from": "alice",
+            "destination": "ef" * 16,
+            "text": "withdrew vote",
+            "sent_at": 101.0,
+            "received_at": 101.0,
+            "id": "u" * 32,
+            "kind": "group",
+            "group": group_id,
+            "group_name": "weekend",
+            "direction": "in",
+            "poll_unvote": {"author": "ef" * 16, "sent_at": 100.0},
+        }
+    )
+    bridge.record_inbound(
+        {
+            "from": "alice",
+            "destination": "ef" * 16,
+            "text": "which day?",
+            "sent_at": 100.0,
+            "received_at": 100.0,
+            "id": "p" * 32,
+            "kind": "group",
+            "group": group_id,
+            "group_name": "weekend",
+        }
+    )
+    bridge.record_inbound(
+        {
+            "from": "alice",
+            "destination": "ef" * 16,
+            "text": "withdrew vote",
+            "sent_at": 101.0,
+            "received_at": 101.0,
+            "id": "u" * 32,
+            "kind": "group",
+            "group": group_id,
+            "group_name": "weekend",
+        }
+    )
+    _, _, feed = _json(bridge, "/api/messages")
+    by_wire = {item.get("wire_id"): item for item in feed["messages"]}
+    assert by_wire["p" * 32]["poll_options"] == ["Saturday", "Sunday"]
+    assert by_wire["u" * 32]["poll_unvote"] == {
+        "author": "ef" * 16,
+        "sent_at": 100.0,
+    }
+
+
 def test_api_groups_lists_known_groups(bridge, node, tmp_path):
     from tau.groups import GroupStore
 

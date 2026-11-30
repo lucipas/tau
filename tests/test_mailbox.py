@@ -1070,6 +1070,25 @@ def test_edit_scheduled_outbox_refuses_poll_leg(tmp_path):
     assert box.get_outbox(entry.id).text == "lunch?"
 
 
+def test_edit_scheduled_outbox_refuses_unvote_leg(tmp_path):
+    box = Mailbox(tmp_path / "mailbox.json")
+    entry = box.enqueue(
+        to=BOB,
+        text="withdrew vote",
+        message_id="cc" + "99" * 15,
+        now=1000.0,
+        send_after=5000.0,
+        poll_unvote={"author": "aa" * 16, "sent_at": 100.0},
+    )
+    with pytest.raises(MailboxError, match="not plain text"):
+        box.edit_scheduled_outbox(entry.id, text="voted: yes", now=2000.0)
+    assert box.get_outbox(entry.id).text == "withdrew vote"
+    assert box.get_outbox(entry.id).poll_unvote == {
+        "author": "aa" * 16,
+        "sent_at": 100.0,
+    }
+
+
 def test_edit_scheduled_outbox_updates_every_group_leg(tmp_path):
     # A scheduled group message fans out to one leg per member, all
     # sharing the group id and the logical send time: editing one leg

@@ -13640,13 +13640,15 @@ class WebBridge:
     def _group_poll_records(
         self, group_ids: Collection[str]
     ) -> Dict[Tuple[str, str], Dict[str, Any]]:
-        """Poll/vote/close inbox records for these groups, by wire id.
+        """Poll/vote/unvote/close inbox records for these groups, by wire id.
 
         One reload serves the whole listing, like
         :meth:`_inbox_reactions_by_target`: each record carries its
         derived ``poll`` tally when it is a poll.  The key covers the
         record's own id and every leg id, so both an inbound copy and
-        an outbound leg resolve to the same record.
+        an outbound leg resolve to the same record.  An unvote-only
+        record carries no tally, but it still resolves: the feed
+        item needs its marker so the unvote is hidden like a vote.
         """
         inbox = getattr(self.node, "inbox", None)
         if inbox is None or not group_ids:
@@ -13664,6 +13666,7 @@ class WebBridge:
             if (
                 record.get("poll_options") is None
                 and record.get("poll_vote") is None
+                and record.get("poll_unvote") is None
                 and record.get("poll_close") is None
             ):
                 continue

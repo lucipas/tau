@@ -2428,7 +2428,7 @@ class Mailbox:
 
         Only an entry still waiting on its not-before time can be edited:
         a due, retry-queued, or already-attempted entry is refused —
-        cancel or retry it instead.  Poll/vote/close/beacon legs are
+        cancel or retry it instead.  Poll/vote/unvote/close/beacon legs are
         refused too: their payload is not plain text.  A scheduled group
         message fans out to one leg per member, so the edit applies to
         every leg sharing the message's (group_id, wire send time) and
@@ -2482,6 +2482,7 @@ class Mailbox:
             if (
                 entry.poll_options is not None
                 or entry.poll_vote is not None
+                or entry.poll_unvote is not None
                 or entry.poll_close is not None
                 or entry.beacon is not None
             ):

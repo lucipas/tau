@@ -11160,6 +11160,39 @@ def test_group_unvote_happy_path(tmp_path, capsys, monkeypatch):
     assert "withdrew your vote on 'which day?'" in capsys.readouterr().out
 
 
+def test_group_unvote_resolves_poll_across_a_rename(
+    tmp_path, capsys, monkeypatch
+):
+    # The poll and the vote were stored under the group's old id; after
+    # a rename the unvote must still resolve the poll and find the
+    # standing vote through the group's lineage.
+    data_dir, group, own_hash = _seed_group_unvote_conversation(tmp_path, capsys)
+    from tau.groups import GroupStore
+
+    store = GroupStore(data_dir / "groups.json")
+    renamed = store.rename(group["id"], "road trip", created_by=own_hash)
+    assert store.lineage(renamed["id"]) == [renamed["id"], group["id"]]
+    monkeypatch.setattr(cli, "TauNode", _FakeGroupSendNode)
+    _FakeGroupSendNode.instances.clear()
+    code = cli.main(
+        [
+            "group",
+            "unvote",
+            "--data-dir",
+            str(data_dir),
+            "road trip",
+            "pppp",
+        ]
+    )
+    assert code == 0
+    node = _FakeGroupSendNode.instances[0]
+    assert node.send_kwargs[0]["poll_unvote"] == {
+        "author": own_hash,
+        "sent_at": 1000.0,
+    }
+    assert "withdrew your vote on 'which day?'" in capsys.readouterr().out
+
+
 def test_group_unvote_refuses_without_standing_vote(
     tmp_path, capsys, monkeypatch
 ):
