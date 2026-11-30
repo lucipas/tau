@@ -1797,6 +1797,14 @@ def test_send_group_message_refused_when_announcements_only_for_member(
     )
     assert response["ok"] is True
     assert len(payloads) == 2
+    # An unvote is not a post either: it still goes out.
+    response = node.send_group_message(
+        "crew",
+        "withdrew vote",
+        poll_unvote={"author": alice.hexhash, "sent_at": 100.0},
+    )
+    assert response["ok"] is True
+    assert len(payloads) == 4
 
 
 def test_send_group_file_refused_when_announcements_only_for_member(tmp_path):

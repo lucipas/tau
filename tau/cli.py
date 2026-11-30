@@ -206,6 +206,7 @@ from .group_polls import (
     is_dm_poll_vote,
     is_group_poll,
     is_group_poll_close,
+    is_group_poll_unvote,
     is_group_poll_vote,
     poll_identity,
     record_imported_group_poll_identities,
@@ -3418,6 +3419,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="fail instead of queueing the vote when a member is offline",
     )
     group_vote.set_defaults(func=cmd_group_vote)
+
+    group_unvote = group_sub.add_parser(
+        "unvote",
+        parents=[common],
+        help="withdraw your vote on a group poll",
+    )
+    group_unvote.add_argument(
+        "group", metavar="GROUP", help="group id, id prefix or name"
+    )
+    group_unvote.add_argument(
+        "poll",
+        metavar="POLL",
+        help="poll message id or unique prefix (see `tau messages --group`)",
+    )
+    group_unvote.add_argument(
+        "--timeout", type=float, default=20.0, metavar="SECONDS"
+    )
+    group_unvote.add_argument(
+        "--no-queue",
+        action="store_true",
+        help="fail instead of queueing the unvote when a member is offline",
+    )
+    group_unvote.set_defaults(func=cmd_group_unvote)
 
     group_close_poll = group_sub.add_parser(
         "close-poll",
@@ -11614,12 +11638,13 @@ def cmd_search(args: argparse.Namespace) -> int:
                 if entry.get("direction") == "out"
                 or entry.get("destination") not in blocked
             ]
-        # Votes and closes are not chat: they ride as records so
+        # Votes, unvotes and closes are not chat: they ride as records so
         # peers can tally them, but they never print as messages.
         inbox_hits = [
             entry
             for entry in entries
             if not is_group_poll_vote(entry)
+            and not is_group_poll_unvote(entry)
             and not is_group_poll_close(entry)
             and not is_dm_poll_vote(entry)
             and not is_dm_poll_close(entry)
@@ -16024,6 +16049,7 @@ def _send_group_local_message(
     send_after: Optional[float] = None,
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Fan one group message out on the running node, for the local send server.
@@ -16057,6 +16083,7 @@ def _send_group_local_message(
         contact=contact,
         poll_options=poll_options,
         poll_vote=poll_vote,
+        poll_unvote=poll_unvote,
         poll_close=poll_close,
     )
     if wait > 0:
@@ -18595,13 +18622,13 @@ def _resolve_group_pin_target(
 def _resolve_group_poll(
     inbox: Inbox, ref: str, group_id: str
 ) -> Dict[str, Any]:
-    """Resolve ``tau group vote`` / ``close-poll`` to one stored group poll.
+    """Resolve ``tau group vote`` / ``unvote`` / ``close-poll`` to one stored group poll.
 
     Same scoping as :func:`_resolve_group_pin_target` but restricted
     to polls: the reference (a message id or unique leg prefix, as
     shown by ``tau messages --group``) must match exactly one stored
-    poll record in this group.  A vote or close record never resolves
-    — only the poll itself can be voted on or closed.
+    poll record in this group.  A vote, unvote or close record never
+    resolves — only the poll itself can be voted on, unvoted, or closed.
     """
     ref = ref.strip()
     if not ref:
@@ -19336,6 +19363,7 @@ def cmd_messages(args: argparse.Namespace) -> int:
             entry
             for entry in shown
             if not is_group_poll_vote(entry)
+            and not is_group_poll_unvote(entry)
             and not is_group_poll_close(entry)
             and not is_dm_poll_vote(entry)
             and not is_dm_poll_close(entry)
@@ -19345,7 +19373,7 @@ def cmd_messages(args: argparse.Namespace) -> int:
                 inbox, registry, entry, blocked=blocked, own_hash=own_hash
             )
         if not printable and shown:
-            print("No chat messages to show — only poll votes.")
+            print("No chat messages to show — only poll votes and unvotes.")
         if more_unread:
             _print_more_unread(registry, more_unread)
         if ignored_unread:
@@ -23262,6 +23290,7 @@ def _send_group_via_running_node(
     contact: Optional[Dict[str, Any]] = None,
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Send a group message through the serving node on its local socket."""
@@ -23287,6 +23316,7 @@ def _send_group_via_running_node(
             send_after=send_after,
             poll_options=poll_options,
             poll_vote=poll_vote,
+            poll_unvote=poll_unvote,
             poll_close=poll_close,
         )
     except LocalIPCUnavailable as exc:
@@ -23308,6 +23338,7 @@ def _send_group_via_local_node(
     contact: Optional[Dict[str, Any]] = None,
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
     node: Optional[TauNode] = None,
     delivered_ids: Optional[Set[str]] = None,
@@ -23345,6 +23376,7 @@ def _send_group_via_local_node(
             contact=contact,
             poll_options=poll_options,
             poll_vote=poll_vote,
+            poll_unvote=poll_unvote,
             poll_close=poll_close,
         )
         # --wait replaces the one-shot flush: wait for each queued leg
@@ -23555,10 +23587,11 @@ def _send_group_poll_message(
     *,
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
     send_after: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Fan one group poll, vote, or close out, like ``cmd_group_send``.
+    """Fan one group poll, vote, unvote, or close out, like ``cmd_group_send``.
 
     Polls carry no expiry, quote, or wait — the same two routes as a
     plain group send (the serving node, else a one-shot local node)
@@ -23577,6 +23610,7 @@ def _send_group_poll_message(
             wait=0.0,
             poll_options=poll_options,
             poll_vote=poll_vote,
+            poll_unvote=poll_unvote,
             poll_close=poll_close,
         )
     return _send_group_via_local_node(
@@ -23588,6 +23622,7 @@ def _send_group_poll_message(
         wait=0.0,
         poll_options=poll_options,
         poll_vote=poll_vote,
+        poll_unvote=poll_unvote,
         poll_close=poll_close,
     )
 
@@ -24082,6 +24117,57 @@ def cmd_group_vote(args: argparse.Namespace) -> int:
     summary = (
         f"voted for {options[index]!r} on {poll.get('text')!r}"
         f" in {group['name']}"
+    )
+    return _report_group_poll_send(args, response, summary)
+
+
+def cmd_group_unvote(args: argparse.Namespace) -> int:
+    config = _make_config(args)
+    group = GroupStore(config.groups_path).find(args.group)
+    if group is None:
+        print(f"error: unknown group: {args.group!r}", file=sys.stderr)
+        return 2
+    inbox = Inbox(config.inbox_path)
+    try:
+        poll = _resolve_group_poll(inbox, args.poll, group["id"])
+    except NodeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    history = _group_poll_history(inbox, group["id"])
+    own_hash = _own_destination_hash(config)
+    tally = group_poll_tally(history, poll, own_hash=own_hash)
+    if tally["closed"]:
+        print("error: this poll is closed", file=sys.stderr)
+        return 2
+    if tally["my_vote"] is None:
+        print(
+            "error: you have no vote on this poll to withdraw",
+            file=sys.stderr,
+        )
+        return 2
+    identity = poll_identity(poll, own_hash)
+    if identity is None:
+        print(
+            "error: this poll has no usable identity;"
+            " it may predate polls or lack an identity",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        response = _send_group_poll_message(
+            args,
+            config,
+            "withdrew vote",
+            poll_unvote={
+                "author": identity[0],
+                "sent_at": identity[1],
+            },
+        )
+    except (NodeError, MailboxError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    summary = (
+        f"withdrew your vote on {poll.get('text')!r}" f" in {group['name']}"
     )
     return _report_group_poll_send(args, response, summary)
 

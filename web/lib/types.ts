@@ -413,6 +413,7 @@ export interface ChatMessage {
   /** Group or DM poll question carried on the message itself. */
   poll_options?: string[];
   poll_vote?: GroupPollVote;
+  poll_unvote?: GroupPollClose;
   poll_close?: GroupPollClose;
   /** Group or DM poll tally, attached by the bridge from the node inbox. */
   poll?: GroupPollTally;
@@ -542,6 +543,7 @@ export interface OutboxEntry {
   /** Poll this leg carries, if any — the API only includes it when set. */
   poll_options?: string[];
   poll_vote?: Record<string, unknown>;
+  poll_unvote?: Record<string, unknown>;
   poll_close?: Record<string, unknown>;
   /** Live-beacon marker this leg carries, if any. */
   beacon?: Record<string, unknown>;

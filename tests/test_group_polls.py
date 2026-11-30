@@ -13,6 +13,7 @@ from tau.group_polls import (
     is_dm_poll_vote,
     is_group_poll,
     is_group_poll_close,
+    is_group_poll_unvote,
     is_group_poll_vote,
     poll_identity,
 )
@@ -85,6 +86,19 @@ def _close(poll, closer, sent_at, seq):
     )
 
 
+def _unvote(poll, voter, sent_at, seq):
+    identity = poll_identity(poll, OWN)
+    assert identity is not None
+    return _record(
+        text="withdrew vote",
+        sender=voter,
+        direction="in" if voter != OWN else "out",
+        sent_at=sent_at,
+        seq=seq,
+        poll_unvote={"author": identity[0], "sent_at": identity[1]},
+    )
+
+
 def test_clean_poll_options_uses_tan_rules():
     assert clean_poll_options(["a", "b"]) == ["a", "b"]
     with pytest.raises(PostError):
@@ -98,12 +112,18 @@ def test_record_classification():
     assert is_group_poll(poll)
     assert not is_group_poll_vote(poll)
     assert not is_group_poll_close(poll)
+    assert not is_group_poll_unvote(poll)
     vote = _vote(poll, BOB, 0, 1001.0, 2)
     assert is_group_poll_vote(vote)
     assert not is_group_poll(vote)
     close = _close(poll, ALICE, 1002.0, 3)
     assert is_group_poll_close(close)
     assert not is_group_poll(close)
+    unvote = _unvote(poll, BOB, 1003.0, 4)
+    assert is_group_poll_unvote(unvote)
+    assert not is_group_poll_vote(unvote)
+    assert not is_group_poll_close(unvote)
+    assert not is_group_poll(unvote)
     assert not is_group_poll(_record(text="plain chat"))
 
 
@@ -178,6 +198,86 @@ def test_attach_tallies_leaves_votes_untouched():
     attach_group_poll_tallies(messages, own_hash=OWN)
     assert messages[0]["poll"]["counts"] == [1, 0]
     assert "poll" not in messages[1]
+
+
+def test_tally_unvote_withdraws_standing_vote():
+    poll = _poll()
+    messages = [
+        poll,
+        _vote(poll, BOB, 0, 1001.0, 2),
+        _vote(poll, CAROL, 1, 1002.0, 3),
+        _unvote(poll, BOB, 1003.0, 4),  # Bob takes his vote back
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [0, 1]
+    assert tally["total"] == 1
+    assert [v["author"] for v in tally["voters"]] == [CAROL]
+
+
+def test_tally_unvote_then_vote_restores_vote():
+    poll = _poll()
+    messages = [
+        poll,
+        _vote(poll, BOB, 0, 1001.0, 2),
+        _unvote(poll, BOB, 1002.0, 3),
+        _vote(poll, BOB, 1, 1003.0, 4),  # Bob votes again
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [0, 1]
+    assert tally["total"] == 1
+
+
+def test_tally_unvote_without_vote_changes_nothing():
+    poll = _poll()
+    messages = [
+        poll,
+        _vote(poll, CAROL, 0, 1001.0, 2),
+        _unvote(poll, BOB, 1002.0, 3),  # Bob never voted
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [1, 0]
+    assert tally["total"] == 1
+
+
+def test_tally_unvote_after_close_is_ignored():
+    poll = _poll()
+    messages = [
+        poll,
+        _vote(poll, BOB, 0, 1001.0, 2),
+        _close(poll, ALICE, 1002.0, 3),  # the author closes
+        _unvote(poll, BOB, 1003.0, 4),  # after the close: ignored
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["closed"] is True
+    assert tally["counts"] == [1, 0]
+    assert tally["total"] == 1
+
+
+def test_tally_unvote_targets_other_poll_ignored():
+    poll = _poll()
+    other = _poll(sent_at=2000.0, seq=10)
+    messages = [
+        poll,
+        other,
+        _vote(poll, BOB, 0, 1001.0, 2),
+        _unvote(other, BOB, 2001.0, 11),  # names the other poll
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [1, 0]
+    assert tally["total"] == 1
+
+
+def test_tally_tracks_own_unvote():
+    poll = _poll(sender=BOB)
+    messages = [
+        poll,
+        _vote(poll, OWN, 1, 1001.0, 2),
+        _unvote(poll, OWN, 1002.0, 3),
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["my_vote"] is None
+    assert tally["counts"] == [0, 0]
+    assert tally["total"] == 0
 
 
 # --- DM polls: the same shape without the group ------------------------

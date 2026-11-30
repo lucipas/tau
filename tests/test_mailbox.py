@@ -2923,6 +2923,23 @@ def test_seal_and_open_carries_poll_vote():
     assert "poll_close" not in message
 
 
+def test_seal_and_open_carries_poll_unvote():
+    sender, recipient = make_identity_pair()
+    blob = seal_message(
+        sender,
+        sender_name="alice",
+        recipient_public_key=recipient.get_public_key(),
+        message_id="msg-unvote",
+        text="withdrew vote",
+        sent_at=4242.0,
+        poll_unvote={"author": "cd" * 16, "sent_at": 4200.0},
+    )
+    message = open_message(recipient, blob)
+    assert message["poll_unvote"] == {"author": "cd" * 16, "sent_at": 4200.0}
+    assert "poll_vote" not in message
+    assert "poll_close" not in message
+
+
 def test_seal_and_open_default_kind_is_chat():
     sender, recipient = make_identity_pair()
     blob = seal_message(
@@ -3552,6 +3569,25 @@ def test_enqueue_group_poll_fields_survive_reload(tmp_path):
         "option": 1,
     }
     assert Mailbox(path).outbox_list()[1].poll_vote == vote.poll_vote
+
+
+def test_enqueue_poll_unvote_roundtrip(tmp_path):
+    path = tmp_path / "mailbox.json"
+    box = Mailbox(path)
+    unvote = box.enqueue(
+        to=BOB,
+        text="withdrew vote",
+        now=2001.0,
+        group={
+            "id": "cd" * 16,
+            "name": "crew",
+            "creator": "aa" * 16,
+            "members": ["aa" * 16, "bb" * 16],
+        },
+        poll_unvote={"author": "aa" * 16, "sent_at": 100.0},
+    )
+    assert unvote.poll_unvote == {"author": "aa" * 16, "sent_at": 100.0}
+    assert Mailbox(path).outbox_list()[0].poll_unvote == unvote.poll_unvote
 
 
 def test_enqueue_rejects_two_poll_fields(tmp_path):
