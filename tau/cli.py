@@ -407,6 +407,7 @@ from .tangents.tan import (
     open_readonly_db,
     pin_post,
     poll_results,
+    post_hidden_reason,
     quoters,
     record_draft_publish,
     refresh_draft_claim,
@@ -24573,7 +24574,9 @@ def _reminder_sender_blocked(
     reminder names the channel, so the sender is the stored channel
     message's author; a Tan reminder names the post, so the sender is
     the stored post's author.  When that message is gone its sender is
-    unknown, and the reminder is hidden.
+    unknown, and the reminder is hidden — and a Tan reminder is hidden
+    too when its post stopped being display-visible (unlinked, or a
+    reply beneath a deleted, expired or blocked ancestor).
     """
     if reminder["kind"] == "group":
         entry = inbox.find(
@@ -24595,6 +24598,8 @@ def _reminder_sender_blocked(
         conn = tan.connect()
         try:
             post = resolve_post(conn, str(reminder["message_id"]))
+            if post_hidden_reason(conn, post, set(blocked)) is not None:
+                return True
         except TanError:
             return True
         finally:
@@ -24680,17 +24685,26 @@ def _resolve_tan_reminder(config: TauConfig, post_ref: str) -> Dict[str, Any]:
 
     The post is resolved by hash or unique prefix, then read as the
     timeline shows it — a deleted or expired post is gone, so it
-    cannot be snoozed.  The record carries the post's ``author`` as
-    ``destination`` and the author's announced name as ``from``, so
-    the shared refusal, block-list and sender-label code below
-    applies unchanged; ``direction`` is ``out`` for the node's own
-    posts, which the shared sent check refuses (remind on a received
-    post, like every other kind).
+    cannot be snoozed.  A post the display paths hide is refused too:
+    an unlinked post, or a reply beneath a deleted, expired or
+    blocked ancestor (see :func:`tan.post_hidden_reason`), the same
+    rule ``tau tan show`` enforces.  The record carries the post's
+    ``author`` as ``destination`` and the author's announced name as
+    ``from``, so the shared refusal, block-list and sender-label code
+    below applies unchanged; ``direction`` is ``out`` for the node's
+    own posts, which the shared sent check refuses (remind on a
+    received post, like every other kind).
     """
     app = TanApp(config, _tan_identity(config), name=config.name)
     conn = app.connect()
     try:
         stored = resolve_post(conn, post_ref)
+        blocked = load_blocked_set(config.blocklist_path)
+        if blocked is None:
+            raise NodeError("cannot remind: the block-list could not be read")
+        reason = post_hidden_reason(conn, stored, set(blocked))
+        if reason is not None:
+            raise NodeError(f"cannot remind on this post: {reason}")
     except TanError as exc:
         raise NodeError(str(exc)) from exc
     finally:
@@ -24736,6 +24750,12 @@ def cmd_remind_add(args: argparse.Namespace) -> int:
             raise NodeError(
                 "cannot remind on a message with no text "
                 "(poll votes and closes carry none)"
+            )
+        if record.get("kind") == "tan":
+            raise NodeError(
+                "cannot remind on a Tan post with no text "
+                "(a repost carries none of its own — "
+                "remind on the original post instead)"
             )
         raise NodeError("cannot remind on a file message: it has no text")
     if record.get("kind") == "note":

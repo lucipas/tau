@@ -44,7 +44,7 @@ except ImportError:  # pragma: no cover - POSIX platforms
 
 from .channels import ChannelError, clean_channel_name
 from .protocol import ProtocolError, normalize_message
-from .tangents.tan import TanError, resolve_post
+from .tangents.tan import TanError, post_hidden_reason, resolve_post
 from .util import atomic_write_json, read_json
 
 log = logging.getLogger(__name__)
@@ -417,7 +417,11 @@ class ReminderStore:
 
 
 def _find_stored(
-    inbox: Any, reminder: Dict[str, Any], channels: Any = None, tan: Any = None
+    inbox: Any,
+    reminder: Dict[str, Any],
+    channels: Any = None,
+    tan: Any = None,
+    blocked: Any = frozenset(),
 ) -> Optional[Dict[str, Any]]:
     """The stored record the reminded message is, or ``None`` if gone.
 
@@ -428,9 +432,11 @@ def _find_stored(
     shows it, so an expired or retracted message is gone here too.
     A Tan reminder is looked up in the Tan store instead:
     :func:`resolve_post` raises for a deleted or expired post, so
-    either is gone here too.  Callers must hold the inbox
-    transaction, so the answer reflects the shared inbox file rather
-    than a stale in-memory copy.
+    either is gone here too — and a post the display paths hide
+    (unlinked, or a reply beneath a deleted, expired or blocked
+    ancestor; see :func:`post_hidden_reason`) is gone here too.
+    Callers must hold the inbox transaction, so the answer reflects
+    the shared inbox file rather than a stale in-memory copy.
     """
     message_id = reminder["message_id"]
     if reminder["kind"] == "tan":
@@ -438,7 +444,10 @@ def _find_stored(
             return None
         conn = tan.connect()
         try:
-            return resolve_post(conn, message_id)
+            post = resolve_post(conn, message_id)
+            if post_hidden_reason(conn, post, set(blocked)) is not None:
+                return None
+            return post
         except TanError:
             return None
         finally:
@@ -513,9 +522,11 @@ def fire_due_reminders(
     cancel`` race for the same reminder, only the one whose removal
     succeeds prints it, and a failed removal means it is not fired.
     A reminder whose message was deleted first, or whose sender is
-    blocked now, is dropped silently — nothing is shown for it.  When
-    ``blocklist_path`` is given and the block-list cannot be read, the
-    reminder stays due (fail closed).  A failure on one reminder never
+    blocked now, is dropped silently — nothing is shown for it.  A
+    Tan reminder whose post stopped being display-visible (unlinked,
+    or a reply beneath a deleted, expired or blocked ancestor) is
+    dropped the same way.  When ``blocklist_path`` is given and the
+    block-list cannot be read, the reminder stays due (fail closed).  A failure on one reminder never
     blocks the others, and this never raises into the mail loop: a bad
     reminder file is treated as nothing-due, with a warning, so one
     corrupt file cannot stall mail.
@@ -551,7 +562,7 @@ def fire_due_reminders(
                 # later instead of dropping a live reminder.
                 continue
             with _inbox_transaction(inbox):
-                entry = _find_stored(inbox, reminder, channels, tan)
+                entry = _find_stored(inbox, reminder, channels, tan, blocked)
                 if entry is None:
                     outcome = "dropped"
                 elif _reminder_author(entry, reminder) in blocked:

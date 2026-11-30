@@ -25,7 +25,13 @@ from tau.reminders import (
     fire_due_reminders,
     parse_remind_at,
 )
-from tau.tangents.tan import TanApp, create_post
+from tau.tangents.tan import (
+    TanApp,
+    create_delete,
+    create_post,
+    create_reply,
+    create_repost,
+)
 
 ALICE_HASH = "aa" * 16
 BOB_HASH = "bb" * 16
@@ -108,6 +114,62 @@ def _seed_tan_post(tmp_path, *, text="remember this post", own=False):
     finally:
         conn.close()
     return data_dir, post["hash"], destination_hash(author).hex()
+
+
+def _seed_tan_thread(tmp_path, *, parent_text="parent post", reply_text="a reply"):
+    """A data dir with a Tan reply beneath a parent post.
+
+    Returns (data_dir, parent hash, reply hash, parent identity,
+    reply identity, parent author hash).  The owner identity is saved
+    to the data dir so the CLI can build its Tan app; the parent is
+    authored by a second identity (bob) and the reply by a third
+    (carol).
+    """
+    data_dir = tmp_path / "node"
+    config = TauConfig.resolve(data_dir=data_dir, name="owner")
+    owner = RNS.Identity()
+    save_identity(owner, config.identity_path)
+    bob = RNS.Identity()
+    carol = RNS.Identity()
+    app = TanApp(config, owner, name="owner", gossip=False)
+    conn = app.connect()
+    try:
+        parent = create_post(conn, bob, parent_text, name="bob")
+        reply = create_reply(conn, carol, parent["hash"], reply_text, name="carol")
+    finally:
+        conn.close()
+    return (
+        data_dir,
+        parent["hash"],
+        reply["hash"],
+        bob,
+        carol,
+        destination_hash(bob).hex(),
+    )
+
+
+def _seed_tan_repost(tmp_path):
+    """A data dir with a Tan repost of another peer's post.
+
+    Returns (data_dir, repost hash, original hash).  The owner
+    identity is saved to the data dir so the CLI can build its Tan
+    app; the original is authored by a second identity (bob) and the
+    repost by a third (carol).
+    """
+    data_dir = tmp_path / "node"
+    config = TauConfig.resolve(data_dir=data_dir, name="owner")
+    owner = RNS.Identity()
+    save_identity(owner, config.identity_path)
+    bob = RNS.Identity()
+    carol = RNS.Identity()
+    app = TanApp(config, owner, name="owner", gossip=False)
+    conn = app.connect()
+    try:
+        original = create_post(conn, bob, "original post", name="bob")
+        repost = create_repost(conn, carol, original["hash"], name="carol")
+    finally:
+        conn.close()
+    return data_dir, repost["hash"], original["hash"]
 
 
 def _remind_main(data_dir, *argv):
@@ -646,12 +708,97 @@ def test_cli_add_refuses_channel_and_tan_together(tmp_path, capsys):
     assert "give --channel or --tan, not both" in capsys.readouterr().err
 
 
+def test_cli_add_tan_refuses_repost_with_no_text(tmp_path, capsys):
+    data_dir, repost_hash, _original_hash = _seed_tan_repost(tmp_path)
+    assert (
+        _remind_main(data_dir, "add", repost_hash, "--tan", "--in", "1h")
+        == cli._EXIT_ERROR
+    )
+    assert "cannot remind on a Tan post with no text" in capsys.readouterr().err
+
+
+def test_cli_add_tan_reply_under_visible_parent(tmp_path, capsys):
+    data_dir, _parent_hash, reply_hash, _bob, _carol, _bob_hash = (
+        _seed_tan_thread(tmp_path)
+    )
+    assert _remind_main(data_dir, "add", reply_hash, "--tan", "--in", "1h") == 0
+    assert "reminder set for Tan post" in capsys.readouterr().out
+
+
+def test_cli_add_tan_refuses_unlinked_post(tmp_path, capsys):
+    data_dir, post_hash, _author = _seed_tan_post(tmp_path)
+    config, app = _tan_app_for(data_dir)
+    conn = app.connect()
+    try:
+        conn.execute("UPDATE posts SET linked = 0 WHERE hash = ?", (post_hash,))
+        conn.commit()
+    finally:
+        conn.close()
+    assert (
+        _remind_main(data_dir, "add", post_hash, "--tan", "--in", "1h")
+        == cli._EXIT_ERROR
+    )
+    assert "post has not linked yet" in capsys.readouterr().err
+
+
+def test_cli_add_tan_refuses_reply_under_deleted_ancestor(tmp_path, capsys):
+    data_dir, parent_hash, reply_hash, bob, _carol, _bob_hash = (
+        _seed_tan_thread(tmp_path)
+    )
+    config, app = _tan_app_for(data_dir)
+    conn = app.connect()
+    try:
+        create_delete(conn, bob, parent_hash, name="bob")
+        conn.commit()
+    finally:
+        conn.close()
+    assert (
+        _remind_main(data_dir, "add", reply_hash, "--tan", "--in", "1h")
+        == cli._EXIT_ERROR
+    )
+    assert (
+        "beneath a deleted, expired, or blocked ancestor"
+        in capsys.readouterr().err
+    )
+
+
+def test_cli_add_tan_refuses_reply_under_blocked_ancestor(tmp_path, capsys):
+    data_dir, _parent_hash, reply_hash, _bob, _carol, bob_hash = (
+        _seed_tan_thread(tmp_path)
+    )
+    config = TauConfig.resolve(data_dir=data_dir, name="owner")
+    save_blocklist(config.blocklist_path, BlockList(blocked=frozenset({bob_hash})))
+    assert (
+        _remind_main(data_dir, "add", reply_hash, "--tan", "--in", "1h")
+        == cli._EXIT_ERROR
+    )
+    assert (
+        "beneath a deleted, expired, or blocked ancestor"
+        in capsys.readouterr().err
+    )
+
+
 def test_list_hides_tan_reminder_for_blocked_sender(tmp_path, capsys):
     data_dir, post_hash, author_hash = _seed_tan_post(tmp_path)
     assert _remind_main(data_dir, "add", post_hash, "--tan", "--in", "1h") == 0
     capsys.readouterr()
     config = TauConfig.resolve(data_dir=data_dir, name="owner")
     save_blocklist(config.blocklist_path, BlockList(blocked=frozenset({author_hash})))
+    assert _remind_main(data_dir, "list") == 0
+    assert "No reminders yet" in capsys.readouterr().out
+
+
+def test_list_hides_tan_reminder_for_unlinked_post(tmp_path, capsys):
+    data_dir, post_hash, _author = _seed_tan_post(tmp_path)
+    assert _remind_main(data_dir, "add", post_hash, "--tan", "--in", "1h") == 0
+    capsys.readouterr()
+    config, app = _tan_app_for(data_dir)
+    conn = app.connect()
+    try:
+        conn.execute("UPDATE posts SET linked = 0 WHERE hash = ?", (post_hash,))
+        conn.commit()
+    finally:
+        conn.close()
     assert _remind_main(data_dir, "list") == 0
     assert "No reminders yet" in capsys.readouterr().out
 
@@ -1150,13 +1297,13 @@ def test_fire_channel_reminder_drops_deleted_message(tmp_path):
     assert len(ReminderStore(config.reminders_path)) == 0
 
 
-def _add_tan_reminder(config, post_hash):
+def _add_tan_reminder(config, post_hash, sender="bob"):
     ReminderStore(config.reminders_path).add(
         message_id=post_hash,
         kind="tan",
         target=post_hash,
         text="remember this post",
-        sender="bob",
+        sender=sender,
         due_at=1500.0,
         now=1000.0,
     )
@@ -1250,6 +1397,51 @@ def test_fire_tan_reminder_drops_blocked_sender(tmp_path):
         now=2000.0,
         blocklist_path=config.blocklist_path,
         tan=app,
+    )
+    assert result["fired"] == []
+    assert len(result["dropped"]) == 1
+    assert len(ReminderStore(config.reminders_path)) == 0
+
+
+def test_fire_tan_reminder_drops_unlinked_post(tmp_path):
+    data_dir, post_hash, _author = _seed_tan_post(tmp_path)
+    config, app = _tan_app_for(data_dir)
+    _add_tan_reminder(config, post_hash)
+    conn = app.connect()
+    try:
+        conn.execute("UPDATE posts SET linked = 0 WHERE hash = ?", (post_hash,))
+        conn.commit()
+    finally:
+        conn.close()
+    inbox = Inbox(config.inbox_path)
+    result = fire_due_reminders(
+        config.reminders_path, inbox, now=2000.0, tan=app
+    )
+    assert result["fired"] == []
+    assert len(result["dropped"]) == 1
+    assert len(ReminderStore(config.reminders_path)) == 0
+
+
+def test_fire_tan_reminder_drops_reply_under_expired_ancestor(tmp_path):
+    data_dir, parent_hash, reply_hash, _bob, _carol, _bob_hash = (
+        _seed_tan_thread(tmp_path)
+    )
+    config, app = _tan_app_for(data_dir)
+    _add_tan_reminder(config, reply_hash, sender="carol")
+    # Expire the parent after the reminder was set: the reply stays
+    # stored, but the timeline hides it beneath the expired ancestor.
+    conn = app.connect()
+    try:
+        conn.execute(
+            "UPDATE posts SET expires_at = ? WHERE hash = ?",
+            (1000.0, parent_hash),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    inbox = Inbox(config.inbox_path)
+    result = fire_due_reminders(
+        config.reminders_path, inbox, now=2000.0, tan=app
     )
     assert result["fired"] == []
     assert len(result["dropped"]) == 1

@@ -3282,6 +3282,24 @@ def ancestry_hidden(
     return False
 
 
+def post_hidden_reason(
+    conn: sqlite3.Connection, post: Dict[str, Any], excluded: Set[str]
+) -> Optional[str]:
+    """Why *post* is hidden from Tan display paths, or ``None``.
+
+    The same rule the display paths enforce (``tau tan show`` states
+    it: an unlinked post is not shown, and a reply beneath a deleted,
+    expired or blocked ancestor is not shown — see
+    :func:`ancestry_hidden`).  The post's own author is not checked
+    here — callers compare it against the block-list themselves.
+    """
+    if not post.get("linked"):
+        return "post has not linked yet"
+    if ancestry_hidden(conn, post, set(excluded)):
+        return "post hangs beneath a deleted, expired, or blocked ancestor"
+    return None
+
+
 def repost_counts(
     conn: sqlite3.Connection,
     targets: Sequence[str],
