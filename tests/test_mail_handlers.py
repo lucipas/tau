@@ -8833,19 +8833,18 @@ def test_late_poll_refused_when_holder_is_not_a_member(tmp_path):
     )
 
 
-def test_late_poll_accepted_inside_clock_skew_band(tmp_path):
-    """#856 Qodo Critical 1: the deposit time and the retirement stamp
-    come from different clocks.  A roster-member holder whose clock
-    runs ahead can store a genuinely pre-retirement poll yet report
-    a stamp just past the retirement — deferring it could never
-    resolve, because neither stamp changes on retry: the holder
-    would expire the only copy while its close stayed deferred.
-    Inside the skew band the poll is accepted on the same
-    roster-member proof as a pre-retirement deposit; a repeated
-    fetch of the same envelope is already-seen, and the close then
-    lands instead of staying deferred behind it."""
-    from tau.group_polls import group_poll_tally
-
+def test_late_poll_refused_inside_clock_skew_band(tmp_path):
+    """#856 Qodo Warning 1 (new on 097f020): the comparison is strict.
+    A roster-member holder whose clock runs ahead can store a
+    genuinely pre-retirement poll yet report a stamp just past the
+    retirement — but an honest roster holder can equally store a NEW
+    poll after the retirement with clocks in sync, and the two cases
+    are indistinguishable from the stamps alone.  A tolerance band
+    would admit the post-retirement one, so a deposit time at or
+    after the retirement stamp is refused outright (fail closed, as
+    the #851 closure requires): no poll is stored, a repeated fetch
+    resolves terminally with no duplicate, and the close stays
+    deferred behind the poll that never lands."""
     node, author, author_hash, group_id, members = (
         _retired_group_without_poll_setup(tmp_path)
     )
@@ -8860,17 +8859,16 @@ def test_late_poll_accepted_inside_clock_skew_band(tmp_path):
             creator_hash=author_hash,
             stored_at=retired_at + 100.0,
         )
-        is True
+        is False
     )
     history = node.inbox.list_messages(
         limit=None, group=group_id, direction=None
     )
-    poll_record = next(
-        record for record in history if record.get("poll_options") is not None
+    assert not any(
+        record.get("poll_options") is not None for record in history
     )
-    assert poll_record["text"] == "which day?"
     # A repeated fetch of the same envelope resolves terminally too:
-    # already seen, acked, no duplicate poll stored.
+    # refused, acked, no poll stored.
     assert (
         _deliver_relayed_poll(
             node,
@@ -8885,35 +8883,21 @@ def test_late_poll_accepted_inside_clock_skew_band(tmp_path):
     history = node.inbox.list_messages(
         limit=None, group=group_id, direction=None
     )
-    assert (
-        sum(
-            1
-            for record in history
-            if record.get("poll_options") is not None
-        )
-        == 1
+    assert not any(
+        record.get("poll_options") is not None for record in history
     )
     close = _retired_poll_close_live(
         node, author, author_hash, group_id, members
     )
-    assert close["ok"] is True
-    history = node.inbox.list_messages(
-        limit=None, group=group_id, direction=None
-    )
-    poll_record = next(
-        record for record in history if record.get("poll_options") is not None
-    )
-    assert (
-        group_poll_tally(history, poll_record, own_hash="ab" * 16)["closed"]
-        is True
-    )
+    assert close["ok"] is False
+    assert close["error"]["code"] == "storage_failed"
 
 
 def test_late_poll_refused_when_own_clock_reads_past_retirement(tmp_path):
-    """#856 Qodo Warning 2: the skew band never applies to this
-    node's own held copies — both stamps are on this node's clock
-    there, so a deposit that reads past the retirement is certainly
-    a later deposit, and stays refused instead of deferring."""
+    """#856 Qodo Warning 2: both stamps are on this node's clock for
+    its own held copies, so a deposit that reads past the retirement
+    is certainly a later deposit, and the strict rule refuses it
+    instead of deferring."""
     node, author, author_hash, group_id, members = (
         _retired_group_without_poll_setup(tmp_path)
     )
@@ -8943,9 +8927,7 @@ def test_late_poll_refused_when_stored_after_retirement(tmp_path):
     """#855: a backdated sent_at is not the gate.  The poll claims
     sent_at 1000.0 — before the retirement — but the holder stored it
     well after this node retired the group, so it was posted under a
-    dead id and stays refused.  The stamp sits beyond the clock-skew
-    band (see test_late_poll_deferred_inside_clock_skew_band), so
-    the ordering is certain, not uncertain."""
+    dead id and stays refused under the strict rule."""
     node, author, author_hash, group_id, members = (
         _retired_group_without_poll_setup(tmp_path)
     )
