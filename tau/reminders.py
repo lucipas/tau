@@ -1,12 +1,13 @@
 """Message reminders: snooze a stored message and be re-pinged later.
 
 A reminder is a one-shot nudge attached to a stored DM, group, or
-channel message, set with ``tau remind add <MSG> --in 1h`` (or
-``--at`` an ISO time; a channel message needs ``--channel NAME``).
+channel message, or a stored Tan post, set with ``tau remind add <MSG> --in 1h`` (or
+``--at`` an ISO time; a channel message needs ``--channel NAME``, a Tan post needs ``--tan``).
 When the node is serving, its mail loop fires due reminders: the
 conversation is marked unread again, so it lights the unread badge,
 and the reminder is printed with the original message text and
-sender — then consumed, never fired twice.
+sender — then consumed, never fired twice.  A Tan reminder has no
+conversation to re-light, so the printed nudge is the whole effect.
 
 Reminders are local-only by construction — there is no wire format
 for them, so a reminder never leaves the node and no peer can learn
@@ -43,6 +44,7 @@ except ImportError:  # pragma: no cover - POSIX platforms
 
 from .channels import ChannelError, clean_channel_name
 from .protocol import ProtocolError, normalize_message
+from .tangents.tan import TanError, post_hidden_reason, resolve_post
 from .util import atomic_write_json, read_json
 
 log = logging.getLogger(__name__)
@@ -60,7 +62,7 @@ MAX_REMINDER_DELAY = 30 * 24 * 60 * 60
 
 REMINDER_ID_BYTES = 8
 
-REMINDER_KINDS = ("peer", "group", "channel")
+REMINDER_KINDS = ("peer", "group", "channel", "tan")
 
 
 class ReminderError(ValueError):
@@ -78,13 +80,25 @@ def _valid_hash(value: Any) -> Optional[str]:
     return value.lower()
 
 
+def _valid_post_hash(value: Any) -> Optional[str]:
+    """A 64-hex Tan post hash, lowercased, or ``None``."""
+    if not isinstance(value, str) or len(value) != 64:
+        return None
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return None
+    return value.lower()
+
+
 def _valid_target(kind: str, target: Any) -> Optional[str]:
     """A reminder target in canonical form, or ``None`` when unusable.
 
     DM and group reminders name a 32-hex destination hash or group
     id; a channel reminder names the channel, validated exactly like
     every other channel name, so ``#General`` and ``#general`` stay
-    distinct the way the channel store keeps them.
+    distinct the way the channel store keeps them; a Tan reminder
+    names the post by its 64-hex hash.
     """
     if kind == "channel":
         if not isinstance(target, str):
@@ -93,6 +107,8 @@ def _valid_target(kind: str, target: Any) -> Optional[str]:
             return clean_channel_name(target)
         except ChannelError:
             return None
+    if kind == "tan":
+        return _valid_post_hash(target)
     return _valid_hash(target)
 
 
@@ -401,7 +417,11 @@ class ReminderStore:
 
 
 def _find_stored(
-    inbox: Any, reminder: Dict[str, Any], channels: Any = None
+    inbox: Any,
+    reminder: Dict[str, Any],
+    channels: Any = None,
+    tan: Any = None,
+    blocked: Any = frozenset(),
 ) -> Optional[Dict[str, Any]]:
     """The stored record the reminded message is, or ``None`` if gone.
 
@@ -410,10 +430,28 @@ def _find_stored(
     same convention as :meth:`Inbox.resolve`.  A channel reminder is
     looked up in the channel store instead: the message as history
     shows it, so an expired or retracted message is gone here too.
+    A Tan reminder is looked up in the Tan store instead:
+    :func:`resolve_post` raises for a deleted or expired post, so
+    either is gone here too — and a post the display paths hide
+    (unlinked, or a reply beneath a deleted, expired or blocked
+    ancestor; see :func:`post_hidden_reason`) is gone here too.
     Callers must hold the inbox transaction, so the answer reflects
     the shared inbox file rather than a stale in-memory copy.
     """
     message_id = reminder["message_id"]
+    if reminder["kind"] == "tan":
+        if tan is None:
+            return None
+        conn = tan.connect()
+        try:
+            post = resolve_post(conn, message_id)
+            if post_hidden_reason(conn, post, set(blocked)) is not None:
+                return None
+            return post
+        except TanError:
+            return None
+        finally:
+            conn.close()
     if reminder["kind"] == "channel":
         if channels is None:
             return None
@@ -441,10 +479,10 @@ def _find_stored(
 def _reminder_author(entry: Dict[str, Any], reminder: Dict[str, Any]) -> Any:
     """The reminded message's sender, for the block-list check.
 
-    Channel messages carry the sender in ``author``; inbox entries
-    carry it in ``destination``.
+    Channel messages and Tan posts carry the sender in ``author``;
+    inbox entries carry it in ``destination``.
     """
-    if reminder["kind"] == "channel":
+    if reminder["kind"] in ("channel", "tan"):
         return entry.get("author")
     return entry.get("destination")
 
@@ -464,6 +502,7 @@ def fire_due_reminders(
     now: Optional[float] = None,
     blocklist_path: Optional[Union[str, Path]] = None,
     channels: Any = None,
+    tan: Any = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Fire every due reminder through an inbox.
 
@@ -475,14 +514,19 @@ def fire_due_reminders(
     cursor moves back to just before it — and needs *channels*, the
     node's channel store; without one it stays due, like a reminder
     held back by an unreadable block-list, and fires on a later pass
-    once channels are available.  The consume is an exclusive claim
+    once channels are available.  A Tan reminder needs *tan*, the
+    node's Tan app, the same way; without one it stays due.  A Tan
+    reminder has no conversation to mark unread, so a stored post
+    fires on the printed nudge alone.  The consume is an exclusive claim
     on the reminder store: when two passes or a ``tau remind
     cancel`` race for the same reminder, only the one whose removal
     succeeds prints it, and a failed removal means it is not fired.
     A reminder whose message was deleted first, or whose sender is
-    blocked now, is dropped silently — nothing is shown for it.  When
-    ``blocklist_path`` is given and the block-list cannot be read, the
-    reminder stays due (fail closed).  A failure on one reminder never
+    blocked now, is dropped silently — nothing is shown for it.  A
+    Tan reminder whose post stopped being display-visible (unlinked,
+    or a reply beneath a deleted, expired or blocked ancestor) is
+    dropped the same way.  When ``blocklist_path`` is given and the
+    block-list cannot be read, the reminder stays due (fail closed).  A failure on one reminder never
     blocks the others, and this never raises into the mail loop: a bad
     reminder file is treated as nothing-due, with a warning, so one
     corrupt file cannot stall mail.
@@ -512,8 +556,13 @@ def fire_due_reminders(
                 # serving channels): keep the reminder due and try
                 # again later instead of dropping a live reminder.
                 continue
+            if reminder["kind"] == "tan" and tan is None:
+                # No Tan store on this pass (the node is not serving
+                # --social): keep the reminder due and try again
+                # later instead of dropping a live reminder.
+                continue
             with _inbox_transaction(inbox):
-                entry = _find_stored(inbox, reminder, channels)
+                entry = _find_stored(inbox, reminder, channels, tan, blocked)
                 if entry is None:
                     outcome = "dropped"
                 elif _reminder_author(entry, reminder) in blocked:
@@ -540,6 +589,11 @@ def fire_due_reminders(
                             outcome = "dropped"
                         else:
                             outcome = "fire" if counts is not None else "dropped"
+                    elif reminder["kind"] == "tan":
+                        # No conversation to mark unread: the printed
+                        # nudge is the whole effect, and the post
+                        # still being stored is the only gate.
+                        outcome = "fire"
                     elif reminder["kind"] == "group":
                         counts = inbox.mark_unread(group=reminder["target"])
                         outcome = "fire" if counts is not None else "dropped"

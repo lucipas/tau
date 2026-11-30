@@ -136,6 +136,7 @@ from .profile import (
 )
 from .tangents.tan import (
     MAX_IMAGE_BYTES,
+    TanApp,
     TanError,
     find_post_by_image,
     init_db as init_tan_db,
@@ -6118,12 +6119,19 @@ class TauNode:
         """
         from .reminders import fire_due_reminders
 
+        # The attached app is the Tan app when serving --social; a
+        # node serving without it has no Tan store to verify posts
+        # against, so Tan reminders stay due for a later pass — the
+        # same rule as channel reminders without --channels.
+        app = getattr(self, "app", None)
+        tan = app if isinstance(app, TanApp) else None
         try:
             result = fire_due_reminders(
                 self.config.reminders_path,
                 self.inbox,
                 blocklist_path=self.config.blocklist_path,
                 channels=getattr(self, "channel_app", None),
+                tan=tan,
             )
         except Exception:  # pragma: no cover - defensive; helper logs
             log.debug("Reminder firing failed", exc_info=True)
