@@ -11193,6 +11193,71 @@ def test_group_unvote_resolves_poll_across_a_rename(
     assert "withdrew your vote on 'which day?'" in capsys.readouterr().out
 
 
+def test_group_poll_tally_counts_post_rename_vote_and_unvote(tmp_path, capsys):
+    # A vote and an unvote sent after a rename are stored under the new
+    # id; the tally must read them through the lineage of the poll's
+    # original id, or the withdrawal never clears my_vote.
+    from tau.group_polls import group_poll_tally
+    from tau.groups import GroupStore
+
+    data_dir, group, own_hash = _seed_group_unvote_conversation(tmp_path, capsys)
+    store = GroupStore(data_dir / "groups.json")
+    renamed = store.rename(group["id"], "road trip", created_by=own_hash)
+    lineage = store.lineage(renamed["id"])
+    config = TauConfig.resolve(data_dir=data_dir, name="alice")
+    inbox = Inbox(config.inbox_path)
+    inbox.append(
+        {
+            "from": "alice",
+            "destination": "",
+            "text": "voted: Sunday",
+            "sent_at": 1003.0,
+            "received_at": 1003.0,
+            "id": "w" * 32,
+            "kind": "group",
+            "group": renamed["id"],
+            "group_name": "road trip",
+            "direction": "out",
+            "leg_sent_at": 1003.0,
+            "poll_vote": {
+                "target": {"author": own_hash, "sent_at": 1000.0},
+                "option": 1,
+            },
+        }
+    )
+    poll = next(
+        m
+        for m in inbox.list_messages(limit=None, group=lineage, direction=None)
+        if m.get("poll_options")
+    )
+    history = inbox.list_messages(limit=None, group=lineage, direction=None)
+    tally = group_poll_tally(
+        history, poll, own_hash=own_hash, conversation_ids=lineage
+    )
+    assert tally["my_vote"] == 1
+    inbox.append(
+        {
+            "from": "alice",
+            "destination": "",
+            "text": "withdrew vote",
+            "sent_at": 1005.0,
+            "received_at": 1005.0,
+            "id": "u" * 32,
+            "kind": "group",
+            "group": renamed["id"],
+            "group_name": "road trip",
+            "direction": "out",
+            "leg_sent_at": 1005.0,
+            "poll_unvote": {"author": own_hash, "sent_at": 1000.0},
+        }
+    )
+    history = inbox.list_messages(limit=None, group=lineage, direction=None)
+    tally = group_poll_tally(
+        history, poll, own_hash=own_hash, conversation_ids=lineage
+    )
+    assert tally["my_vote"] is None
+
+
 def test_group_unvote_refuses_without_standing_vote(
     tmp_path, capsys, monkeypatch
 ):
