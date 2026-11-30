@@ -263,6 +263,10 @@ from .profile import (
     resolve_avatar,
     save_local_profile,
 )
+from .channel_poll_closes import (
+    ChannelPollClosesError,
+    schedule_channel_poll_close,
+)
 from .dm_poll_closes import (
     DmPollClosesError,
     schedule_dm_poll_close,
@@ -5441,6 +5445,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="schedule the poll: queue it now and ask it after "
         "this long (e.g. 30s, 5m, 2h, 7d; at most 7d) — needs a node "
         "serving with --channels to publish it",
+    )
+    channel_poll.add_argument(
+        "--close-after",
+        default=None,
+        metavar="DURATION",
+        help="close the poll by itself this long after it goes out "
+        "(e.g. 30s, 5m, 2h, 7d; at most 7d — cannot be combined "
+        "with --delay)",
     )
     channel_poll.add_argument("--ttl", type=int, default=MAX_GOSSIP_TTL, metavar="HOPS")
     channel_poll.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS")
@@ -12226,6 +12238,69 @@ def _report_channel_poll_send(
     return _EXIT_OK
 
 
+def _register_channel_poll_close(
+    config: TauConfig,
+    channel: str,
+    result: Dict[str, Any],
+    close_after_seconds: float,
+) -> Optional[float]:
+    """Schedule the close for a just-posted channel poll; None when it cannot be.
+
+    The close registers once the poll exists — its identity is the
+    channel, this node's hash, and the send time (``created_at`` on
+    the stored message) — so a poll stored locally only (``--no-publish``)
+    registers nothing: there is no poll out in the channel to close.
+    The deadline counts from the poll's send time, not from when the
+    command returns: a slow publish must not push the close past the
+    deadline.  A schedule that cannot be recorded warns instead of
+    failing the command: the poll is already posted, and dropping it
+    would lose the question, not just the deadline.
+    """
+    published = result.get("published")
+    if published is None:
+        print(
+            "warning: the poll was stored locally, so no close was scheduled",
+            file=sys.stderr,
+        )
+        return None
+    message = result.get("message") or {}
+    created_at = message.get("created_at")
+    if isinstance(created_at, bool) or not isinstance(created_at, (int, float)):
+        print(
+            "warning: could not schedule the poll close: the send did "
+            "not report its send time",
+            file=sys.stderr,
+        )
+        return None
+    own_hash = _own_destination_hash(config)
+    if own_hash is None:
+        print(
+            "warning: could not schedule the poll close: this node has "
+            "no identity",
+            file=sys.stderr,
+        )
+        return None
+    close_at = float(created_at) + close_after_seconds
+    try:
+        # allow_due: a deadline that passed while the poll was going
+        # out is kept for the close sweep, which closes it, rather
+        # than dropping the close for a poll that was just posted.
+        return schedule_channel_poll_close(
+            config.channel_poll_closes_path,
+            channel,
+            own_hash.lower(),
+            float(created_at),
+            close_at,
+            allow_due=True,
+        )
+    except ChannelPollClosesError as exc:
+        print(
+            f"warning: could not schedule the poll close: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
 def cmd_channel_poll(args: argparse.Namespace) -> int:
     config = _make_config(args)
     try:
@@ -12239,11 +12314,34 @@ def cmd_channel_poll(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     delay_text = getattr(args, "delay", None)
+    close_after_seconds = 0.0
+    close_after_text = getattr(args, "close_after", None)
+    if close_after_text is not None:
+        try:
+            close_after_seconds = _parse_duration(
+                close_after_text,
+                flag="--close-after",
+                max_seconds=MAX_POLL_CLOSE_AFTER,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if delay_text is not None:
         if getattr(args, "no_publish", False):
             print(
                 "error: --delay cannot be combined with --no-publish — "
                 "a scheduled poll is published later, not stored only",
+                file=sys.stderr,
+            )
+            return 2
+        if close_after_text is not None:
+            # A delayed poll is queued and only exists once it goes
+            # out, so its close cannot be registered at schedule
+            # time — like the group rule, refuse the combination
+            # outright.
+            print(
+                "error: --close-after cannot be combined with --delay — "
+                "a delayed poll only exists once it goes out",
                 file=sys.stderr,
             )
             return 2
@@ -12298,6 +12396,16 @@ def cmd_channel_poll(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     summary = f"poll posted to #{name}: {args.question}"
+    close_at = None
+    if close_after_text is not None:
+        close_at = _register_channel_poll_close(
+            config, name, result, close_after_seconds
+        )
+        if close_at is not None:
+            summary += (
+                f"\n  closes {_ago(close_after_seconds)} after it goes out"
+            )
+            result["close_at"] = close_at
     return _report_channel_poll_send(args, result, summary)
 
 

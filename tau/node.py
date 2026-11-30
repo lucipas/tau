@@ -5844,6 +5844,12 @@ class TauNode:
                     "Scheduled DM poll-close round failed", exc_info=True
                 )
             try:
+                self._close_due_channel_polls()
+            except Exception:  # pragma: no cover - defensive
+                log.debug(
+                    "Scheduled channel poll-close round failed", exc_info=True
+                )
+            try:
                 self._publish_due_scheduled_channel_messages()
             except Exception:  # pragma: no cover - defensive
                 log.debug("Scheduled channel-message publish failed", exc_info=True)
@@ -6028,6 +6034,48 @@ class TauNode:
         if result["closed"]:
             log.info(
                 "Closed %d DM poll(s) at their scheduled deadline",
+                result["closed"],
+            )
+
+    def _close_due_channel_polls(self) -> None:
+        """Close channel polls whose scheduled deadline has come.
+
+        Only when a channel app is attached (``tau serve --channels``):
+        a channel close is a channel message, so without one there is
+        no publisher, and the schedule simply waits for a serving node
+        that has one.  A close that fails for a transient reason keeps
+        its schedule for the next pass — see
+        ``tau.channel_poll_closes`` — so this never raises into the
+        mail loop.
+        """
+        app = getattr(self, "channel_app", None)
+        if app is None:
+            return
+        channel_poll_closes_path = getattr(
+            self.config, "channel_poll_closes_path", None
+        )
+        if channel_poll_closes_path is None:
+            return
+        from .channel_poll_closes import close_due_channel_polls
+        from .poll_closes import CLOSE_PASS_BUDGET_SECONDS
+
+        stop_event = getattr(self, "_stop_event", None)
+        try:
+            result = close_due_channel_polls(
+                channel_poll_closes_path,
+                self,
+                app,
+                should_stop=stop_event.is_set if stop_event is not None else None,
+                deadline=time.monotonic() + CLOSE_PASS_BUDGET_SECONDS,
+            )
+        except Exception:  # pragma: no cover - defensive; helper logs
+            log.debug(
+                "Scheduled channel poll-close round failed", exc_info=True
+            )
+            return
+        if result["closed"]:
+            log.info(
+                "Closed %d channel poll(s) at their scheduled deadline",
                 result["closed"],
             )
 

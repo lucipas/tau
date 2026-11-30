@@ -55,6 +55,7 @@ SCHEDULED_POSTS_FILE_NAME = "scheduled-posts.json"
 POLL_CLOSES_FILE_NAME = "poll-closes.json"
 GROUP_POLL_CLOSES_FILE_NAME = "group-poll-closes.json"
 DM_POLL_CLOSES_FILE_NAME = "dm-poll-closes.json"
+CHANNEL_POLL_CLOSES_FILE_NAME = "channel-poll-closes.json"
 SCHEDULED_CHANNEL_MESSAGES_FILE_NAME = "scheduled-channel-messages.json"
 SCHEDULED_FILES_FILE_NAME = "scheduled-files.json"
 AUTO_BACKUPS_FILE_NAME = "auto-backups.json"
@@ -119,6 +120,7 @@ class TauConfig:
     poll_closes_path: Path
     group_poll_closes_path: Path
     dm_poll_closes_path: Path
+    channel_poll_closes_path: Path
     scheduled_channel_messages_path: Path
     scheduled_files_path: Path
     scheduled_files_dir: Path
@@ -195,6 +197,7 @@ class TauConfig:
             poll_closes_path=base / POLL_CLOSES_FILE_NAME,
             group_poll_closes_path=base / GROUP_POLL_CLOSES_FILE_NAME,
             dm_poll_closes_path=base / DM_POLL_CLOSES_FILE_NAME,
+            channel_poll_closes_path=base / CHANNEL_POLL_CLOSES_FILE_NAME,
             scheduled_channel_messages_path=base
             / SCHEDULED_CHANNEL_MESSAGES_FILE_NAME,
             scheduled_files_path=base / SCHEDULED_FILES_FILE_NAME,

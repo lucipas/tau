@@ -11087,6 +11087,20 @@ def test_parser_channel_poll_vote_close_poll():
     )
     assert args.func is cli.cmd_channel_poll
     assert args.options == ["Saturday", "Sunday"]
+    args = parser.parse_args(
+        [
+            "channel",
+            "poll",
+            "general",
+            "which day?",
+            "Saturday",
+            "Sunday",
+            "--close-after",
+            "2h",
+        ]
+    )
+    assert args.func is cli.cmd_channel_poll
+    assert args.close_after == "2h"
     args = parser.parse_args(["channel", "vote", "general", "pppp", "2"])
     assert args.func is cli.cmd_channel_vote
     assert args.poll == "pppp"
@@ -16746,3 +16760,110 @@ def test_channel_poll_delay_rejects_bad_combinations(tmp_path, capsys):
     )
     assert code == 2
     assert "a poll needs 2-8 options" in capsys.readouterr().err
+
+
+def test_channel_poll_close_after_registers_close(tmp_path, capsys, monkeypatch):
+    from tau.channel_poll_closes import load_channel_poll_closes
+
+    data_dir = _init_node(tmp_path, "node", "alice")
+    assert _run_channel(tmp_path, "join", "general") == 0
+    capsys.readouterr()
+    config = TauConfig.resolve(data_dir=data_dir, name="alice")
+    created_at = 1700000000.0
+
+    def fake_send(args, send_config, channel, text, **kwargs):
+        assert channel == "general"
+        assert kwargs["poll_options"] == ["Saturday", "Sunday"]
+        return {
+            "message": {
+                "hash": "p" * 32,
+                "created_at": created_at,
+                "channel": "general",
+            },
+            "published": {"delivered": 1, "peers": 1, "errors": []},
+        }
+
+    monkeypatch.setattr(cli, "_send_channel_poll_message", fake_send)
+    code = cli.main(
+        [
+            "channel",
+            "poll",
+            "--data-dir",
+            str(data_dir),
+            "general",
+            "which day?",
+            "Saturday",
+            "Sunday",
+            "--close-after",
+            "2h",
+        ]
+    )
+    assert code == 0
+    assert "closes 2h after it goes out" in capsys.readouterr().out
+    closes = load_channel_poll_closes(data_dir / "channel-poll-closes.json")
+    assert len(closes) == 1
+    entry = next(iter(closes.values()))
+    assert entry["channel"] == "general"
+    assert entry["sent_at"] == created_at
+    assert entry["close_at"] == created_at + 7200.0
+    assert entry["author"] == cli._own_destination_hash(config)
+
+
+def test_channel_poll_close_after_registers_nothing_when_stored_locally(
+    tmp_path, capsys
+):
+    from tau.channel_poll_closes import load_channel_poll_closes
+
+    _init_node(tmp_path, "node", "alice")
+    assert _run_channel(tmp_path, "join", "general") == 0
+    capsys.readouterr()
+
+    code = _run_channel(
+        tmp_path,
+        "poll",
+        "general",
+        "which day?",
+        "Saturday",
+        "Sunday",
+        "--no-publish",
+        "--close-after",
+        "2h",
+    )
+    assert code == 0
+    err = capsys.readouterr().err
+    assert "stored locally, so no close was scheduled" in err
+    assert load_channel_poll_closes(tmp_path / "node" / "channel-poll-closes.json") == {}
+
+
+def test_channel_poll_close_after_refuses_delay_and_long_horizon(tmp_path, capsys):
+    _init_node(tmp_path, "node", "alice")
+    assert _run_channel(tmp_path, "join", "general") == 0
+    capsys.readouterr()
+
+    code = _run_channel(
+        tmp_path,
+        "poll",
+        "general",
+        "which day?",
+        "Saturday",
+        "Sunday",
+        "--delay",
+        "5m",
+        "--close-after",
+        "1h",
+    )
+    assert code == 2
+    assert "cannot be combined with --delay" in capsys.readouterr().err
+
+    code = _run_channel(
+        tmp_path,
+        "poll",
+        "general",
+        "which day?",
+        "Saturday",
+        "Sunday",
+        "--close-after",
+        "8d",
+    )
+    assert code == 2
+    assert "at most 1w" in capsys.readouterr().err
