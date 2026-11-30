@@ -54,7 +54,7 @@ def _poll_record(*, author=OWN_HASH, sent_at=1000.0, direction="out"):
     return record
 
 
-def _close_record(*, author=OWN_HASH, sent_at=1000.0):
+def _close_record(*, author=OWN_HASH, sent_at=1000.0, group=GROUP_ID):
     return {
         "from": "alice",
         "destination": author,
@@ -63,11 +63,16 @@ def _close_record(*, author=OWN_HASH, sent_at=1000.0):
         "received_at": 1005.0,
         "id": "c" * 31 + "1",
         "kind": "group",
-        "group": GROUP_ID,
+        "group": group,
         "group_name": "weekend",
         "direction": "in",
         "poll_close": {"author": author, "sent_at": sent_at},
     }
+
+
+# The successor id a rename leaves behind: the live record carries
+# the old id in its lineage, like GroupStore.rename does.
+NEW_GROUP_ID = "34" * 16
 
 
 class _FakeGroups:
@@ -82,6 +87,33 @@ class _FakeGroups:
         # Mirror GroupStore.get_retired: the retained record of a
         # retired group, for closes addressed to a rotated roster.
         return self._retired_groups.get(group_id)
+
+    def lineage_for(self, group_id):
+        # Mirror GroupStore.lineage_for: a live id resolves to
+        # itself plus its verified predecessors; a retired id
+        # resolves through its live successor first.
+        group = self._groups.get(group_id)
+        if group is not None:
+            return [group_id] + list(group.get("renamed_from") or [])
+        for live in self._groups.values():
+            if group_id in (live.get("renamed_from") or []):
+                return [live["id"]] + list(live.get("renamed_from") or [])
+        return [group_id]
+
+
+def _renamed_groups():
+    """Groups where GROUP_ID retired under a successor id."""
+    groups = _FakeGroups(
+        {
+            NEW_GROUP_ID: {
+                "id": NEW_GROUP_ID,
+                "name": "road trip",
+                "renamed_from": [GROUP_ID],
+            }
+        }
+    )
+    groups._retired_groups[GROUP_ID] = {"id": GROUP_ID, "name": "weekend"}
+    return groups
 
 
 class _FakeNode:
@@ -344,6 +376,43 @@ def test_close_due_group_polls_drops_a_manually_closed_poll(tmp_path):
     node = _FakeNode(tmp_path)
     _seed_poll(node)
     node.inbox.append(_close_record())
+
+    result = close_due_group_polls(path, node, now=2500.0)
+    assert result == {"closed": 0, "dropped": 1, "kept": 0}
+    assert node.send_calls == []
+    assert load_group_poll_closes(path) == {}
+
+
+def test_close_due_group_polls_drops_a_close_recorded_under_successor_id(
+    tmp_path,
+):
+    # The author closed the poll after the rename, so the close is
+    # stored under the successor id; the scheduled close must still
+    # see it through the lineage, or it re-sends a second close.
+    path = tmp_path / "group-poll-closes.json"
+    schedule_group_poll_close(path, GROUP_ID, OWN_HASH, 1000.0, 2000.0, now=1000.0)
+    node = _FakeNode(tmp_path)
+    node.groups = _renamed_groups()
+    _seed_poll(node)
+    node.inbox.append(_close_record(group=NEW_GROUP_ID))
+
+    result = close_due_group_polls(path, node, now=2500.0)
+    assert result == {"closed": 0, "dropped": 1, "kept": 0}
+    assert node.send_calls == []
+    assert load_group_poll_closes(path) == {}
+
+
+def test_close_due_group_polls_drops_a_missing_poll_with_a_close_under_successor_id(
+    tmp_path,
+):
+    # Same as above, but the poll record itself is gone from the
+    # inbox (sent-cap eviction): the close-record check must still
+    # find the successor-id close, or the schedule re-sends it.
+    path = tmp_path / "group-poll-closes.json"
+    schedule_group_poll_close(path, GROUP_ID, OWN_HASH, 1000.0, 2000.0, now=1000.0)
+    node = _FakeNode(tmp_path)
+    node.groups = _renamed_groups()
+    node.inbox.append(_close_record(group=NEW_GROUP_ID))
 
     result = close_due_group_polls(path, node, now=2500.0)
     assert result == {"closed": 0, "dropped": 1, "kept": 0}

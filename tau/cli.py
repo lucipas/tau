@@ -24184,19 +24184,29 @@ def cmd_group_poll(args: argparse.Namespace) -> int:
 
 def cmd_group_vote(args: argparse.Namespace) -> int:
     config = _make_config(args)
-    group = GroupStore(config.groups_path).find(args.group)
+    store = GroupStore(config.groups_path)
+    group = store.find(args.group)
     if group is None:
         print(f"error: unknown group: {args.group!r}", file=sys.stderr)
         return 2
     inbox = Inbox(config.inbox_path)
+    # A poll posted before a rename lives under a predecessor id:
+    # resolve it and tally it across the group's verified lineage,
+    # or a close recorded under the successor id never blocks the vote.
+    group_ids = store.lineage(group["id"])
     try:
-        poll = _resolve_group_poll(inbox, args.poll, group["id"])
+        poll = _resolve_group_poll(inbox, args.poll, group_ids)
     except NodeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    history = _group_poll_history(inbox, group["id"])
+    history = _group_poll_history(inbox, group_ids)
     own_hash = _own_destination_hash(config)
-    tally = group_poll_tally(history, poll, own_hash=own_hash)
+    # The tally spans the lineage too: a close recorded under the
+    # successor id still counts toward a poll posted under a
+    # predecessor id, or a vote on a closed poll is allowed.
+    tally = group_poll_tally(
+        history, poll, own_hash=own_hash, conversation_ids=group_ids
+    )
     if tally["closed"]:
         print("error: this poll is closed", file=sys.stderr)
         return 2
@@ -24308,13 +24318,19 @@ def cmd_group_unvote(args: argparse.Namespace) -> int:
 
 def cmd_group_close_poll(args: argparse.Namespace) -> int:
     config = _make_config(args)
-    group = GroupStore(config.groups_path).find(args.group)
+    store = GroupStore(config.groups_path)
+    group = store.find(args.group)
     if group is None:
         print(f"error: unknown group: {args.group!r}", file=sys.stderr)
         return 2
     inbox = Inbox(config.inbox_path)
+    # A poll posted before a rename lives under a predecessor id:
+    # resolve it and tally it across the group's verified lineage,
+    # or a close recorded under the successor id never blocks a
+    # second close.
+    group_ids = store.lineage(group["id"])
     try:
-        poll = _resolve_group_poll(inbox, args.poll, group["id"])
+        poll = _resolve_group_poll(inbox, args.poll, group_ids)
     except NodeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -24333,8 +24349,13 @@ def cmd_group_close_poll(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    history = _group_poll_history(inbox, group["id"])
-    tally = group_poll_tally(history, poll, own_hash=own_hash)
+    history = _group_poll_history(inbox, group_ids)
+    # The tally spans the lineage too: a close recorded under the
+    # successor id still counts toward a poll posted under a
+    # predecessor id, or closing an already-closed poll is allowed.
+    tally = group_poll_tally(
+        history, poll, own_hash=own_hash, conversation_ids=group_ids
+    )
     if tally["closed"]:
         print("error: this poll is already closed", file=sys.stderr)
         return 2

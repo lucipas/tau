@@ -11096,6 +11096,85 @@ def test_group_vote_rejects_closed_poll_and_bad_option(
     assert _FakeGroupSendNode.instances == []
 
 
+def test_group_vote_resolves_poll_across_a_rename(
+    tmp_path, capsys, monkeypatch
+):
+    # The poll was posted under the group's old id; after a rename
+    # the vote must still resolve it through the group's lineage.
+    data_dir, group = _seed_group_poll_conversation(tmp_path)
+    from tau.groups import GroupStore
+
+    store = GroupStore(data_dir / "groups.json")
+    renamed = store.rename(group["id"], "road trip", created_by="ab" * 16)
+    assert store.lineage(renamed["id"]) == [renamed["id"], group["id"]]
+    monkeypatch.setattr(cli, "TauNode", _FakeGroupSendNode)
+    _FakeGroupSendNode.instances.clear()
+    code = cli.main(
+        [
+            "group",
+            "vote",
+            "--data-dir",
+            str(data_dir),
+            "road trip",
+            "pppp",
+            "2",
+        ]
+    )
+    assert code == 0
+    node = _FakeGroupSendNode.instances[0]
+    assert node.send_kwargs[0]["poll_vote"] == {
+        "target": {"author": "ab" * 16, "sent_at": 1000.0},
+        "option": 1,
+    }
+    assert "voted for 'Sunday'" in capsys.readouterr().out
+
+
+def test_group_vote_refuses_when_close_recorded_under_successor_id(
+    tmp_path, capsys, monkeypatch
+):
+    # The author closed the poll after the rename, so the close is
+    # stored under the successor id; the vote must still see it
+    # through the lineage, or a closed poll accepts new votes.
+    data_dir, group = _seed_group_poll_conversation(tmp_path)
+    from tau.groups import GroupStore
+
+    store = GroupStore(data_dir / "groups.json")
+    renamed = store.rename(group["id"], "road trip", created_by="ab" * 16)
+    config = TauConfig.resolve(data_dir=data_dir, name="bob")
+    inbox = Inbox(config.inbox_path)
+    inbox.append(
+        {
+            "from": "alice",
+            "destination": "ab" * 16,
+            "text": "closed the poll",
+            "sent_at": 1004.0,
+            "received_at": 1005.0,
+            "id": "c" * 31 + "1",
+            "kind": "group",
+            "group": renamed["id"],
+            "group_name": "road trip",
+            "direction": "in",
+            "poll_close": {"author": "ab" * 16, "sent_at": 1000.0},
+        }
+    )
+    monkeypatch.setattr(cli, "TauNode", _FakeGroupSendNode)
+    _FakeGroupSendNode.instances.clear()
+    code = cli.main(
+        [
+            "group",
+            "vote",
+            "--data-dir",
+            str(data_dir),
+            "road trip",
+            "pppp",
+            "1",
+        ]
+    )
+    assert code == 2
+    assert "this poll is closed" in capsys.readouterr().err
+    assert _FakeGroupSendNode.instances == []
+
+
 def test_group_close_poll_requires_creator(tmp_path, capsys, monkeypatch):
     data_dir, group = _seed_group_poll_conversation(tmp_path)
     monkeypatch.setattr(cli, "TauNode", _FakeGroupSendNode)
@@ -11162,6 +11241,74 @@ def test_group_close_poll_happy_path(tmp_path, capsys, monkeypatch):
         "sent_at": 1000.0,
     }
     assert "closed the poll" in capsys.readouterr().out
+
+
+def test_group_close_poll_refuses_when_close_recorded_under_successor_id(
+    tmp_path, capsys, monkeypatch
+):
+    # The poll was closed after the rename, so the close is stored
+    # under the successor id; a second close must still see it
+    # through the lineage, or a closed poll can be closed twice.
+    data_dir = _init_node(tmp_path, "node", "alice")
+    capsys.readouterr()
+    own_hash = _id_destination(data_dir, capsys)
+    from tau.groups import GroupStore
+
+    store = GroupStore(data_dir / "groups.json")
+    group = store.create(
+        "weekend", [own_hash, "cd" * 16], created_by=own_hash
+    )
+    config = TauConfig.resolve(data_dir=data_dir, name="alice")
+    inbox = Inbox(config.inbox_path)
+    inbox.append(
+        {
+            "from": "alice",
+            "destination": "",
+            "text": "which day?",
+            "sent_at": 1001.0,
+            "received_at": 1001.0,
+            "id": "p" * 32,
+            "kind": "group",
+            "group": group["id"],
+            "group_name": "weekend",
+            "direction": "out",
+            "leg_sent_at": 1000.0,
+            "poll_options": ["Saturday", "Sunday"],
+        }
+    )
+    renamed = store.rename(group["id"], "road trip", created_by=own_hash)
+    assert store.lineage(renamed["id"]) == [renamed["id"], group["id"]]
+    inbox.append(
+        {
+            "from": "alice",
+            "destination": "",
+            "text": "closed the poll",
+            "sent_at": 1004.0,
+            "received_at": 1004.0,
+            "id": "c" * 31 + "1",
+            "kind": "group",
+            "group": renamed["id"],
+            "group_name": "road trip",
+            "direction": "out",
+            "leg_sent_at": 1004.0,
+            "poll_close": {"author": own_hash, "sent_at": 1000.0},
+        }
+    )
+    monkeypatch.setattr(cli, "TauNode", _FakeGroupSendNode)
+    _FakeGroupSendNode.instances.clear()
+    code = cli.main(
+        [
+            "group",
+            "close-poll",
+            "--data-dir",
+            str(data_dir),
+            "road trip",
+            "pppp",
+        ]
+    )
+    assert code == 2
+    assert "this poll is already closed" in capsys.readouterr().err
+    assert _FakeGroupSendNode.instances == []
 
 
 def _seed_group_unvote_conversation(tmp_path, capsys, *, vote=True, close=False):

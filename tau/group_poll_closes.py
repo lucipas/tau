@@ -355,45 +355,61 @@ def due_group_poll_closes(
 
 def _find_poll(
     node: Any, entry: Dict[str, Any]
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
     """This node's stored copy of the scheduled poll, plus its history.
 
     The poll is the group's stored poll record whose identity is the
     entry's (author, send time): a member's copy would carry a
     different leg id, so the identity — not the id — is the match.
     The history is returned with it so the caller can tally without
-    re-reading the inbox.
+    re-reading the inbox.  The entry names the group id the poll was
+    posted under, which may be a predecessor after a rename, so the
+    history spans the verified rename lineage resolved from either
+    end — a close recorded under the successor id is in it — and the
+    lineage is returned with the history for the tally.
     """
+    groups = getattr(node, "groups", None)
+    group_ids = (
+        groups.lineage_for(entry["group"])
+        if groups is not None
+        else [entry["group"]]
+    )
     history = node.inbox.list_messages(
-        limit=None, group=entry["group"], direction=None
+        limit=None, group=group_ids, direction=None
     )
     own_hash = node.destination_hexhash
     target = (entry["author"], float(entry["sent_at"]))
     for record in history:
         if not is_group_poll(record):
             continue
-        if record.get("group") != entry["group"]:
+        if record.get("group") not in group_ids:
             continue
         if poll_identity(record, own_hash) != target:
             continue
-        return record, history
-    return None, history
+        return record, history, group_ids
+    return None, history, group_ids
 
 
 def _has_close_record(
     history: List[Dict[str, Any]],
     entry: Dict[str, Any],
     own_hash: Optional[str],
+    group_ids: Optional[List[str]] = None,
 ) -> bool:
     """True when the poll already has a close on record from its author.
 
     The close record is what the tally itself reads, so this is the
     same check the tally would make — only without needing the poll
     record, which is what the caller is missing.  A close from anyone
-    but the poll's author is not a close.
+    but the poll's author is not a close.  ``group_ids`` is the poll's
+    verified rename lineage: a close recorded under the successor id
+    still counts, or the scheduled close re-sends after a manual one.
     """
     for record in history:
-        if record.get("group") != entry["group"]:
+        if group_ids is not None:
+            if record.get("group") not in group_ids:
+                continue
+        elif record.get("group") != entry["group"]:
             continue
         if not is_group_poll_close(record):
             continue
@@ -574,7 +590,7 @@ def close_due_group_polls(
             kept += len(due) - index
             break
         try:
-            poll, history = _find_poll(node, entry)
+            poll, history, group_ids = _find_poll(node, entry)
         except Exception:  # noqa: BLE001 - a failed lookup retries
             log.warning(
                 "Scheduled group poll close for %s failed to resolve; "
@@ -611,7 +627,7 @@ def close_due_group_polls(
             # from here.  Only a close already on record, or an
             # explicit retract, ends it — otherwise the close still
             # goes out from the entry alone.
-            if _has_close_record(history, entry, own_hash):
+            if _has_close_record(history, entry, own_hash, group_ids):
                 log.info(
                     "Dropping scheduled group poll close for %s: poll is "
                     "already closed",
@@ -635,7 +651,9 @@ def close_due_group_polls(
                 continue
             # No close, no retract: retention or a local delete took
             # the record, not the poll — fall through and send.
-        elif group_poll_tally(history, poll, own_hash=own_hash)["closed"]:
+        elif group_poll_tally(
+            history, poll, own_hash=own_hash, conversation_ids=group_ids
+        )["closed"]:
             # A manual close made before the deadline: the poll is
             # already closed — drop the schedule, do not re-send it.
             log.info(

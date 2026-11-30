@@ -7488,13 +7488,16 @@ class WebBridge:
         return message
 
     def _resolve_group_poll_record(
-        self, group_id: str, ref: Any
+        self, group_id: Union[str, List[str]], ref: Any
     ) -> Dict[str, Any]:
         """Resolve a console poll reference to its inbox poll record.
 
         *ref* is a wire id or unique prefix, as shown by
         ``tau messages --group`` or carried on the console entry.
         Only a poll resolves — a vote or close record never does.
+        ``group_id`` may be a rename lineage (current id plus
+        verified predecessors), so a poll posted before a rename
+        still resolves.
         """
         inbox = getattr(self.node, "inbox", None)
         if inbox is None:
@@ -7541,17 +7544,24 @@ class WebBridge:
             raise ValueError("target group is required")
         self.node.groups.list_groups()
         group_record = self.node.groups.find(group.strip())
-        poll = self._resolve_group_poll_record(group_record["id"], poll_ref)
+        # A poll posted before a rename lives under a predecessor id:
+        # resolve it and tally it across the group's verified lineage,
+        # or a close recorded under the successor id never blocks the vote.
+        group_ids = self.node.groups.lineage(group_record["id"])
+        poll = self._resolve_group_poll_record(group_ids, poll_ref)
         inbox = getattr(self.node, "inbox", None)
         history = (
-            inbox.list_messages(
-                limit=None, group=group_record["id"], direction=None
-            )
+            inbox.list_messages(limit=None, group=group_ids, direction=None)
             if inbox is not None
             else []
         )
         own_hash = getattr(self.node, "destination_hexhash", None)
-        tally = group_poll_tally(history, poll, own_hash=own_hash)
+        # The tally spans the lineage too: a close recorded under the
+        # successor id still counts toward a poll posted under a
+        # predecessor id, or a vote on a closed poll is allowed.
+        tally = group_poll_tally(
+            history, poll, own_hash=own_hash, conversation_ids=group_ids
+        )
         if tally["closed"]:
             raise ValueError("this poll is closed")
         options = tally["options"]
@@ -7593,7 +7603,12 @@ class WebBridge:
             raise ValueError("target group is required")
         self.node.groups.list_groups()
         group_record = self.node.groups.find(group.strip())
-        poll = self._resolve_group_poll_record(group_record["id"], poll_ref)
+        # A poll posted before a rename lives under a predecessor id:
+        # resolve it and tally it across the group's verified lineage,
+        # or a close recorded under the successor id never blocks a
+        # second close.
+        group_ids = self.node.groups.lineage(group_record["id"])
+        poll = self._resolve_group_poll_record(group_ids, poll_ref)
         own_hash = getattr(self.node, "destination_hexhash", None)
         identity = poll_identity(poll, own_hash)
         if identity is None:
@@ -7602,13 +7617,16 @@ class WebBridge:
             raise ValueError("only the poll's creator can close it")
         inbox = getattr(self.node, "inbox", None)
         history = (
-            inbox.list_messages(
-                limit=None, group=group_record["id"], direction=None
-            )
+            inbox.list_messages(limit=None, group=group_ids, direction=None)
             if inbox is not None
             else []
         )
-        tally = group_poll_tally(history, poll, own_hash=own_hash)
+        # The tally spans the lineage too: a close recorded under the
+        # successor id still counts toward a poll posted under a
+        # predecessor id, or closing an already-closed poll is allowed.
+        tally = group_poll_tally(
+            history, poll, own_hash=own_hash, conversation_ids=group_ids
+        )
         if tally["closed"]:
             raise ValueError("this poll is already closed")
         return self.send_group_message(
