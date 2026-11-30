@@ -28,7 +28,7 @@ itself instead.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple
 
 from .protocol import (
     ProtocolError,
@@ -244,6 +244,7 @@ def _poll_tally(
     is_close: Any = None,
     is_unvote: Any = None,
     conversation_field: str = "group",
+    conversation_ids: Optional[Collection[str]] = None,
 ) -> Dict[str, Any]:
     """Derive a poll's tally from the conversation's stored messages.
 
@@ -258,6 +259,11 @@ def _poll_tally(
     vote — ``{"author", "name", "option", "voted_at"}``, newest vote
     first — plus this node's own standing vote under ``"my_vote"``
     (an option index, or ``None``).
+    ``conversation_ids`` widens the conversation to several ids —
+    a group poll's rename lineage — so votes, unvotes and closes
+    recorded under a successor id still count toward a poll posted
+    under a predecessor id.  Without it the conversation is just
+    the poll's own id.
     """
     options = _clean_poll_options(poll.get("poll_options"))
     identity = poll_identity(poll, own_hash)
@@ -271,13 +277,18 @@ def _poll_tally(
             "voters": [],
             "my_vote": None,
         }
+    conversations = (
+        {conversation}
+        if conversation_ids is None
+        else {str(item) for item in conversation_ids}
+    )
     author, _sent_at = identity
     # The earliest close from the poll's own author freezes the
     # tally: votes sent after it do not count, like a Tan poll's
     # close cutoff.  A close from anyone else is not a close.
     cutoff: Optional[float] = None
     for record in messages:
-        if record.get(conversation_field) != conversation or not is_close(
+        if record.get(conversation_field) not in conversations or not is_close(
             record
         ):
             continue
@@ -298,7 +309,7 @@ def _poll_tally(
     # vote: the tally froze at the close.
     standing: Dict[str, Dict[str, Any]] = {}
     for record in messages:
-        if record.get(conversation_field) != conversation:
+        if record.get(conversation_field) not in conversations:
             continue
         vote = None
         unvote = None
@@ -384,11 +395,15 @@ def group_poll_tally(
     poll: Dict[str, Any],
     *,
     own_hash: Optional[str] = None,
+    conversation_ids: Optional[Collection[str]] = None,
 ) -> Dict[str, Any]:
     """Derive a group poll's tally from the group's stored messages.
 
     ``messages`` is the group's history (any order); ``poll`` is the
     poll record.  See :func:`_poll_tally` for the shape returned.
+    ``conversation_ids`` widens the tally to a rename lineage, so
+    votes recorded under a successor id count toward a poll posted
+    under a predecessor id.
     """
     return _poll_tally(
         messages,
@@ -398,6 +413,7 @@ def group_poll_tally(
         is_close=is_group_poll_close,
         is_unvote=is_group_poll_unvote,
         conversation_field="group",
+        conversation_ids=conversation_ids,
     )
 
 
@@ -406,6 +422,7 @@ def dm_poll_tally(
     poll: Dict[str, Any],
     *,
     own_hash: Optional[str] = None,
+    conversation_ids: Optional[Collection[str]] = None,
 ) -> Dict[str, Any]:
     """Derive a DM poll's tally from the conversation's stored messages.
 
@@ -421,6 +438,7 @@ def dm_poll_tally(
         is_vote=is_dm_poll_vote,
         is_close=is_dm_poll_close,
         conversation_field="destination",
+        conversation_ids=conversation_ids,
     )
 
 

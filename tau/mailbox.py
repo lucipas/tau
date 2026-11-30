@@ -151,6 +151,22 @@ MAX_GROUP_POLL_IDENTITIES_PER_AUTHOR = 64
 # take the 7-day mail TTL to arrive — so the identity lives twice the
 # mail TTL from when it was recorded.
 GROUP_POLL_IDENTITY_RETENTION = 2 * DEFAULT_TTL
+# Retired-group poll unvotes (see record_retired_group_poll_unvote)
+# are rarer still — one per withdrawal accepted under a retired id —
+# so their own smaller cap keeps the same earliest-expiry eviction
+# without sharing the poll-identity budget.
+MAX_RETIRED_GROUP_POLL_UNVOTES = 1024
+# One sender may hold at most this many retired-group unvote markers:
+# a removed member flooding the pool with withdrawals must not evict
+# another sender's live markers (see
+# _evict_retired_group_poll_unvotes).
+MAX_RETIRED_GROUP_POLL_UNVOTES_PER_SENDER = 64
+# An unvote marker must outlive the window a repeat copy of that
+# withdrawal can still arrive in: the leg may take the mail TTL to
+# arrive, and a close for the same poll may be scheduled up to a week
+# after it — so the marker lives twice the mail TTL from when it was
+# recorded, like a poll identity.
+RETIRED_GROUP_POLL_UNVOTE_RETENTION = 2 * DEFAULT_TTL
 # Sent-message history (for read receipts) and queued receipts waiting
 # on an unreachable sender.  Both are small metadata records, capped
 # like the seen set; sent entries also keep the text so `tau messages
@@ -189,6 +205,49 @@ def _group_retraction_key(
     sender signed round-trips through the marker store.
     """
     return f"{sender_hash}:{group_id}:{float(sent_at)!r}"
+
+
+def _retired_group_poll_unvote_key(
+    sender_hash: str, group_id: str, author_hash: str, sent_at: float
+) -> str:
+    """One flat key for a retired-group unvote: (sender, group, poll target).
+
+    The poll target is the poll author's hash plus the poll's shared
+    send time, so one key names one member's withdrawal from one poll
+    in one retired group — another member's withdrawal, another poll,
+    or another group never collides.  The float is keyed by repr so
+    the exact value a sender signed round-trips through the marker
+    store (see :func:`_group_retraction_key`).
+    """
+    return f"{sender_hash}:{group_id}:{author_hash}:{float(sent_at)!r}"
+
+
+def _retired_group_poll_unvote_key_for(
+    sender_hash: Any, group_id: Any, target: Any
+) -> Optional[str]:
+    """The marker key for a retired-group unvote, or ``None``.
+
+    The target must be a cleaned poll target — a dict carrying the
+    poll author's hash and the poll's shared send time.  Anything
+    else cannot name a withdrawal and never matches a marker.
+    """
+    if not isinstance(sender_hash, str) or not isinstance(group_id, str):
+        return None
+    if not isinstance(target, dict):
+        return None
+    author = target.get("author")
+    sent_at = target.get("sent_at")
+    if not isinstance(author, str):
+        return None
+    try:
+        return _retired_group_poll_unvote_key(
+            sender_hash.lower(),
+            group_id.lower(),
+            author.lower(),
+            float(sent_at),
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _sent_group_retraction_key(group_id: str, sent_at: float) -> str:
@@ -1418,6 +1477,14 @@ class Mailbox:
         # itself still validates.  Keyed like the group-retraction
         # markers, with the expiry as the value.
         self._group_poll_identities: Dict[str, float] = {}
+        # Retired-group poll unvotes (see
+        # record_retired_group_poll_unvote): the logical identity —
+        # (sender, group, poll target) — of every withdrawal accepted
+        # under a retired group id, so a repeat copy with a fresh wire
+        # id is acknowledged without appending another record and
+        # evicting unrelated inbox history.  Keyed like the
+        # group-retraction markers, with the expiry as the value.
+        self._retired_group_poll_unvotes: Dict[str, float] = {}
         # Confirmed edits whose local apply is deferred: the delivery
         # was confirmed but the final-sibling check timed out, so the
         # sender's own copies still hold the old text.  The next
@@ -1577,6 +1644,9 @@ class Mailbox:
             self._retract_cleanup_blocked = state["retract_cleanup_blocked"]
             self._group_pending_edits = state["group_pending_edits"]
             self._group_poll_identities = state["group_poll_identities"]
+            self._retired_group_poll_unvotes = state[
+                "retired_group_poll_unvotes"
+            ]
             self._pending_local_edits = state["pending_local_edits"]
             self._aborted_local_edits = state["aborted_local_edits"]
             self._sent = state["sent"]
@@ -1746,6 +1816,10 @@ class Mailbox:
             raw.get("group_poll_identities"),
             retention=GROUP_POLL_IDENTITY_RETENTION,
         )
+        retired_group_poll_unvotes = _parse_retraction_markers(
+            raw.get("retired_group_poll_unvotes"),
+            retention=RETIRED_GROUP_POLL_UNVOTE_RETENTION,
+        )
         pending_local_edits = _parse_pending_local_edits(
             raw.get("pending_local_edits")
         )
@@ -1853,6 +1927,7 @@ class Mailbox:
             "retract_cleanup_blocked": retract_cleanup_blocked,
             "group_pending_edits": group_pending_edits,
             "group_poll_identities": group_poll_identities,
+            "retired_group_poll_unvotes": retired_group_poll_unvotes,
             "pending_local_edits": pending_local_edits,
             "aborted_local_edits": aborted_local_edits,
             "sent": sent,
@@ -1892,6 +1967,9 @@ class Mailbox:
                     for key, marker in self._group_pending_edits.items()
                 },
                 "group_poll_identities": dict(self._group_poll_identities),
+                "retired_group_poll_unvotes": dict(
+                    self._retired_group_poll_unvotes
+                ),
                 "pending_local_edits": [
                     dict(record) for record in self._pending_local_edits
                 ],
@@ -3629,6 +3707,94 @@ class Mailbox:
             until = self._group_poll_identities.get(key)
             return until is not None and timestamp < float(until)
 
+    def record_retired_group_poll_unvote(
+        self,
+        sender_hash: str,
+        group_id: str,
+        target: Dict[str, Any],
+        *,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Remember a withdrawal accepted under a retired group id.
+
+        The marker is keyed by the withdrawal's logical identity —
+        (sender, group, poll target) — so a repeat copy of the same
+        withdrawal with a fresh wire id is acknowledged without
+        appending another record (see
+        :meth:`has_retired_group_poll_unvote`).  It lives for the
+        possible arrival lifetime of a duplicate copy
+        (RETIRED_GROUP_POLL_UNVOTE_RETENTION), like a retraction
+        marker.  Recording the same withdrawal again refreshes its
+        expiry.  Returns False when the identity cannot be formed (a
+        non-hex sender or group, or a malformed target).
+        """
+        key = _retired_group_poll_unvote_key_for(sender_hash, group_id, target)
+        if key is None:
+            return False
+        timestamp = now if now is not None else time.time()
+        with self._transaction():
+            self._retired_group_poll_unvotes[key] = (
+                timestamp + RETIRED_GROUP_POLL_UNVOTE_RETENTION
+            )
+            self._evict_retired_group_poll_unvotes(sender_hash.lower())
+            self.save()
+            return True
+
+    def _evict_retired_group_poll_unvotes(self, sender_hash: str) -> None:
+        """Keep the retired-unvote marker pool within its caps, sender-fairly.
+
+        First the sender that just recorded a marker drops its own
+        earliest-expiry markers past its per-sender share.  Then the
+        global cap is enforced by evicting the earliest-expiry marker
+        of whichever sender holds the most markers, so a flood from
+        one sender never displaces another sender's live marker.
+
+        Call with the transaction held.
+        """
+        pool = self._retired_group_poll_unvotes
+
+        def owner(key: str) -> str:
+            return key.partition(":")[0]
+
+        own = [key for key in pool if owner(key) == sender_hash]
+        while len(own) > MAX_RETIRED_GROUP_POLL_UNVOTES_PER_SENDER:
+            oldest = min(own, key=lambda key: pool[key])
+            own.remove(oldest)
+            del pool[oldest]
+        while len(pool) > MAX_RETIRED_GROUP_POLL_UNVOTES:
+            counts: Dict[str, int] = {}
+            for key in pool:
+                counts[owner(key)] = counts.get(owner(key), 0) + 1
+            heaviest = max(counts, key=lambda s: counts[s])
+            oldest = min(
+                (key for key in pool if owner(key) == heaviest),
+                key=lambda key: pool[key],
+            )
+            del pool[oldest]
+
+    def has_retired_group_poll_unvote(
+        self,
+        sender_hash: str,
+        group_id: str,
+        target: Dict[str, Any],
+        *,
+        now: Optional[float] = None,
+    ) -> bool:
+        """True when a live unvote marker covers this withdrawal.
+
+        An expired marker reads as absent even before :meth:`prune`
+        sweeps it away; a marker for another sender, group, or poll
+        target never matches.  A malformed target cannot match a
+        recorded marker.
+        """
+        key = _retired_group_poll_unvote_key_for(sender_hash, group_id, target)
+        if key is None:
+            return False
+        with self._lock:
+            timestamp = now if now is not None else time.time()
+            until = self._retired_group_poll_unvotes.get(key)
+            return until is not None and timestamp < float(until)
+
     # -- sent-retraction markers -------------------------------------------
 
     def record_sent_retraction(
@@ -4035,6 +4201,13 @@ class Mailbox:
             ]
             for key in dead_group_poll_identities:
                 del self._group_poll_identities[key]
+            dead_retired_group_poll_unvotes = [
+                key
+                for key, until in self._retired_group_poll_unvotes.items()
+                if until <= timestamp
+            ]
+            for key in dead_retired_group_poll_unvotes:
+                del self._retired_group_poll_unvotes[key]
             dead_aborted_local_edits = [
                 key
                 for key, until in self._aborted_local_edits.items()
@@ -4064,6 +4237,7 @@ class Mailbox:
                 or dead_sent_group_retracted
                 or dead_group_pending_edits
                 or dead_group_poll_identities
+                or dead_retired_group_poll_unvotes
                 or dead_aborted_local_edits
                 or dead_retract_cleanup_blocked
             ):

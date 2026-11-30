@@ -24146,7 +24146,12 @@ def cmd_group_unvote(args: argparse.Namespace) -> int:
         return 2
     history = _group_poll_history(inbox, group_ids)
     own_hash = _own_destination_hash(config)
-    tally = group_poll_tally(history, poll, own_hash=own_hash)
+    # The tally spans the lineage too: a vote or withdrawal recorded
+    # under the successor id still counts toward a poll posted under
+    # a predecessor id, or a post-rename unvote never clears my_vote.
+    tally = group_poll_tally(
+        history, poll, own_hash=own_hash, conversation_ids=group_ids
+    )
     if tally["closed"]:
         print("error: this poll is closed", file=sys.stderr)
         return 2

@@ -3343,6 +3343,49 @@ class TauNode:
         except (OSError, ValueError, TypeError):
             return False
 
+    def _has_retired_group_poll_unvote(
+        self,
+        group_id: str,
+        sender: str,
+        target: Dict[str, Any],
+    ) -> bool:
+        """True when this sender already withdrew from this poll here.
+
+        The same scan :meth:`_has_retired_group_poll` makes for the
+        poll itself, but for the withdrawal: a stored unvote record
+        under this group id, from this sender, naming the same poll
+        target.  It covers a repeat copy that arrived while the
+        durable marker (see
+        :meth:`_accept_retired_group_poll_unvote`) was still being
+        recorded — the marker is what survives inbox eviction, this
+        scan is what catches the copy that landed first.
+        """
+        inbox = getattr(self, "inbox", None)
+        if inbox is None:
+            return False
+        try:
+            history = inbox.list_messages(
+                limit=None, group=group_id, direction=None
+            )
+        except (OSError, ValueError):
+            return False
+        sender = (sender or "").lower()
+        for record in history:
+            if record.get("group") != group_id:
+                continue
+            unvote = record.get("poll_unvote")
+            if not isinstance(unvote, dict):
+                continue
+            if (unvote.get("author"), unvote.get("sent_at")) != (
+                target["author"],
+                target["sent_at"],
+            ):
+                continue
+            if str(record.get("destination") or "").lower() != sender:
+                continue
+            return True
+        return False
+
     def _record_group_poll_identity(
         self, record: Dict[str, Any], author_hash: str
     ) -> None:
@@ -3668,7 +3711,13 @@ class TauNode:
         (see :meth:`_handle_group_message` /
         :meth:`_deliver_collected`), so the sender retries once the
         poll arrives — an unvote can outrun its poll — and nothing is
-        stored meanwhile.
+        stored meanwhile.  A repeat copy of the same withdrawal is
+        acknowledged without storing it: a durable marker (see
+        :meth:`tau.mailbox.Mailbox.record_retired_group_poll_unvote`)
+        plus a history scan for the same sender and target keep each
+        distinct copy from occupying another slot in the capped
+        received history — the returned record then carries
+        ``retired_poll_unvote_duplicate`` instead.
         """
         try:
             target = clean_group_poll_target(poll_unvote)
@@ -3691,6 +3740,45 @@ class TauNode:
             # _deliver_collected).
             retired["retired_poll_unvote_deferred"] = True
             return retired
+        # A repeat copy of the same withdrawal — a fresh wire id for a
+        # withdrawal this node already stored — must not append
+        # another record: each copy would occupy a slot in the capped
+        # received history and eventually evict unrelated messages.
+        # The durable marker survives inbox eviction; the history
+        # scan covers a copy that landed while the marker was still
+        # being recorded.  A different member's withdrawal, or a
+        # withdrawal from another poll, never matches either check.
+        if self._has_retired_group_poll_unvote(
+            group_id, sender_hash, target
+        ):
+            retired["retired_poll_unvote_duplicate"] = True
+            return retired
+        mailbox = getattr(self, "mailbox", None)
+        if mailbox is not None:
+            has_unvote = getattr(
+                mailbox, "has_retired_group_poll_unvote", None
+            )
+            if has_unvote is not None:
+                try:
+                    duplicate = bool(
+                        has_unvote(sender_hash, group_id, target)
+                    )
+                except (OSError, ValueError, TypeError):
+                    duplicate = False
+                if duplicate:
+                    retired["retired_poll_unvote_duplicate"] = True
+                    return retired
+            record_unvote = getattr(
+                mailbox, "record_retired_group_poll_unvote", None
+            )
+            if record_unvote is not None:
+                try:
+                    record_unvote(sender_hash, group_id, target)
+                except (OSError, ValueError, TypeError):
+                    log.warning(
+                        "Could not record retired-group poll unvote",
+                        exc_info=True,
+                    )
         # Transient marker on the returned copy (get_retired hands out
         # a fresh dict, so this never persists): the handlers rewrite
         # an unvote accepted this way to the canonical unvote, so a
@@ -4005,6 +4093,20 @@ class TauNode:
             return response_error(
                 "storage_failed",
                 "group poll has not arrived yet",
+            )
+        if group.get("retired_poll_unvote_duplicate"):
+            # This withdrawal was already stored for this sender and
+            # poll: acknowledge it without appending another record,
+            # so repeated copies cannot evict unrelated inbox history.
+            # The sender treats the ok as delivered and drops the leg.
+            return response_ok(
+                echo=message["text"],
+                received_at=received_at,
+                server=self.name,
+                node=self.destination_hexhash,
+                group=group["id"],
+                duplicate=True,
+                expired=False,
             )
         if group.get("retired_poll_unvote"):
             # An unvote accepted under a retired id must not smuggle a
@@ -11106,6 +11208,11 @@ class TauNode:
                 raise DeliveryDeferredError(
                     "group poll has not arrived yet"
                 )
+            if pinned.get("retired_poll_unvote_duplicate"):
+                # Same as the live path: a repeat copy is acknowledged
+                # without storing it, so the holder drops the envelope
+                # instead of this node appending another record.
+                return True
             if pinned.get("retired_poll_unvote"):
                 # Same as the live path: an unvote accepted under a
                 # retired id must not smuggle a post — rewrite it to

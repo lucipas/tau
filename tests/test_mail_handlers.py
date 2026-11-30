@@ -8184,6 +8184,178 @@ def test_retired_group_poll_unvote_defers_when_its_poll_has_not_arrived(
     ]
 
 
+def test_retired_group_poll_unvote_repeat_is_acknowledged_without_storing(
+    tmp_path,
+):
+    """A repeat copy of the same withdrawal — a fresh wire id for a
+    withdrawal this node already stored — is acknowledged without
+    appending another record, so it cannot evict unrelated inbox
+    history.  Another member's withdrawal for the same poll is a
+    different withdrawal and still lands."""
+    node, author, author_hash, third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    first = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2500.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert first["ok"] is True
+    assert first["duplicate"] is False
+    again = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-2",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2600.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert again["ok"] is True
+    assert again["duplicate"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 1
+    # A different member withdrawing from the same poll is not a
+    # repeat: the marker is keyed by sender as well as target.
+    other = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-3",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2700.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=third,
+    )
+    assert other["ok"] is True
+    assert other["duplicate"] is False
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 2
+
+
+def test_retired_group_poll_unvote_repeat_is_acknowledged_after_eviction(
+    tmp_path,
+):
+    """The repeat acknowledgement survives inbox eviction: once the
+    stored withdrawal itself is gone, the durable marker still
+    answers the copy instead of storing it again."""
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    first = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2500.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert first["ok"] is True
+    # Retention evicts the stored withdrawal; the marker lives on.
+    node.inbox.delete("retired-unvote-1")
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not [
+        record for record in history if record.get("poll_unvote") is not None
+    ]
+    again = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-2",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2600.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert again["ok"] is True
+    assert again["duplicate"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not [
+        record for record in history if record.get("poll_unvote") is not None
+    ]
+
+
+def test_retired_group_poll_unvote_repeat_is_acknowledged_when_relayed(
+    tmp_path,
+):
+    """Same acknowledgement on the relayed path: a repeat copy inside
+    a sealed envelope is acked without storing a second record."""
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    node.identity = RNS.Identity()
+
+    def _sealed_unvote(message_id):
+        return seal_message(
+            author,
+            sender_name="alice",
+            recipient_public_key=node.identity.get_public_key(),
+            message_id=message_id,
+            text="withdrew vote",
+            sent_at=2500.0,
+            group={
+                "id": group_id,
+                "name": "weekend",
+                "creator": author_hash,
+                "members": members,
+            },
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        )
+
+    assert node._deliver_collected(
+        open_message(node.identity, _sealed_unvote("retired-unvote-relayed-1"))
+    ) is True
+    assert node._deliver_collected(
+        open_message(node.identity, _sealed_unvote("retired-unvote-relayed-2"))
+    ) is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 1
+
+
 def test_canonical_edit_text_fails_closed_when_retired_lookup_fails(tmp_path):
     """A failed retired-group lookup must not read as "not retired":
     when get_retired() raises, the canonical text is kept instead
