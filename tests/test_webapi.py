@@ -19937,6 +19937,38 @@ def test_group_poll_vote_endpoint_refuses_closed_poll(bridge, node):
     assert "closed" in payload["error"]["message"]
 
 
+def test_group_poll_vote_endpoint_refuses_close_recorded_under_successor_id(
+    bridge, node
+):
+    # The author closed the poll after the rename, so the close is
+    # stored under the successor id; the console vote must still see
+    # it through the lineage, or a closed poll accepts new votes.
+    group_id = _seed_group_poll(node, bridge)
+    renamed = node.groups.rename(group_id, "road trip", created_by=PEER_HASH)
+    close_record = {
+        "from": "alice",
+        "destination": PEER_HASH,
+        "text": "closed the poll",
+        "kind": "group",
+        "group": renamed["id"],
+        "group_name": "road trip",
+        "sent_at": 120.0,
+        "received_at": 121.0,
+        "id": "wire-close",
+        "poll_close": {"author": PEER_HASH, "sent_at": 100.0},
+    }
+    node.inbox.append(dict(close_record))
+    bridge.record_inbound(dict(close_record), publish=False)
+    status, _, payload = _json(
+        bridge,
+        "/api/groups/vote",
+        method="POST",
+        body={"group": "road trip", "poll": "wire-poll", "option": 1},
+    )
+    assert status == 400
+    assert "closed" in payload["error"]["message"]
+
+
 def test_group_poll_close_endpoint_requires_creator(bridge, node):
     _seed_group_poll(node, bridge)
     status, _, payload = _json(
@@ -19978,6 +20010,55 @@ def test_group_poll_close_endpoint_closes_own_poll(bridge, node):
         "author": node.destination_hexhash,
         "sent_at": 100.0,
     }
+
+
+def test_group_poll_close_endpoint_refuses_close_recorded_under_successor_id(
+    bridge, node
+):
+    # The poll was closed after the rename, so the close is stored
+    # under the successor id; a second close from the console must
+    # still see it through the lineage, or a closed poll can be
+    # closed twice.
+    group_id = node.groups.list_groups()[0]["id"]
+    poll = {
+        "from": "tester",
+        "destination": PEER_HASH,
+        "text": "Tea or coffee?",
+        "kind": "group",
+        "group": group_id,
+        "group_name": "crew",
+        "direction": "out",
+        "leg_sent_at": 100.0,
+        "sent_at": 101.0,
+        "received_at": 101.0,
+        "id": "wire-own-poll",
+        "poll_options": ["Tea", "Coffee"],
+    }
+    node.inbox.append(dict(poll))
+    renamed = node.groups.rename(group_id, "road trip", created_by=PEER_HASH)
+    close_record = {
+        "from": "tester",
+        "destination": node.destination_hexhash,
+        "text": "closed the poll",
+        "kind": "group",
+        "group": renamed["id"],
+        "group_name": "road trip",
+        "direction": "out",
+        "leg_sent_at": 120.0,
+        "sent_at": 121.0,
+        "received_at": 121.0,
+        "id": "wire-own-close",
+        "poll_close": {"author": node.destination_hexhash, "sent_at": 100.0},
+    }
+    node.inbox.append(dict(close_record))
+    status, _, payload = _json(
+        bridge,
+        "/api/groups/close-poll",
+        method="POST",
+        body={"group": "road trip", "poll": "wire-own-poll"},
+    )
+    assert status == 400
+    assert "already closed" in payload["error"]["message"]
 
 
 def _seed_dm_poll(node, bridge, *, author=PEER_HASH, close=False, unvote=False):
