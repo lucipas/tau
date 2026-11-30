@@ -3350,12 +3350,12 @@ class TauNode:
         group_id: str,
         sender: str,
         poll_target: Dict[str, Any],
-    ) -> Tuple[bool, Optional[float]]:
+    ) -> Tuple[bool, Optional[Tuple[float, int]]]:
         """This sender's standing withdrawal for a retired-group poll.
 
-        Returns ``(withdrawn, latest_vote_sent_at)``: whether the
-        sender's latest word for this poll in this group's history
-        is already a withdrawal, and the send time of their latest
+        Returns ``(withdrawn, latest_vote)``: whether the sender's
+        latest word for this poll in this group's history is already
+        a withdrawal, and the (send time, sequence) of their latest
         vote for it (or ``None`` when they have none on record).
         The same scan :meth:`_has_retired_group_poll` makes for the
         poll itself, but for the sender's votes and withdrawals: the
@@ -3365,9 +3365,12 @@ class TauNode:
         intervening vote is a new withdrawal, not a repeat.  The
         send time is the shared leg time, as the tally reads it: a
         received record's ``sent_at``, a sent record's
-        ``leg_sent_at``.  A history that cannot be read fails closed
-        toward "not withdrawn": the durable marker still catches
-        the repeat.
+        ``leg_sent_at``.  The vote key keeps the sequence because
+        the tally orders by (send time, sequence): a vote at the
+        same send time but a later sequence is still standing, and
+        the durable marker check needs the same tie-breaker.  A
+        history that cannot be read fails closed toward "not
+        withdrawn": the durable marker still catches the repeat.
         """
         inbox = getattr(self, "inbox", None)
         if inbox is None:
@@ -3417,10 +3420,7 @@ class TauNode:
         withdrawn = latest_unvote is not None and (
             latest_vote is None or latest_unvote > latest_vote
         )
-        return (
-            withdrawn,
-            latest_vote[0] if latest_vote is not None else None,
-        )
+        return (withdrawn, latest_vote)
 
     def _retired_group_poll_unvote_duplicate(
         self,
@@ -3459,11 +3459,52 @@ class TauNode:
                     sender_hash,
                     group_id,
                     poll_target,
-                    latest_vote_sent_at=latest_vote,
+                    latest_vote_sent_at=(
+                        latest_vote[0]
+                        if latest_vote is not None
+                        else None
+                    ),
+                    latest_vote_seq=(
+                        latest_vote[1]
+                        if latest_vote is not None
+                        else None
+                    ),
                 )
             )
         except (OSError, ValueError, TypeError):
             return False
+
+    def _stored_group_message_seq(
+        self, message_id: Any, group_id: str
+    ) -> Optional[int]:
+        """The inbox sequence of a stored group copy, or ``None``.
+
+        The marker for a retired-group poll withdrawal carries the
+        stored copy's sequence (see
+        :meth:`_record_retired_group_poll_unvote`):
+        :meth:`tau.inbox.Inbox.append_group_message` builds its own
+        entry, so the caller's record never carries it — look the
+        stored copy up by its wire id.  A copy that landed on a
+        retry keeps the first copy's sequence, which is the one the
+        tally orders by.  ``None`` reads as sequence 0 at the
+        marker, the earliest possible, so it never claims to
+        outrank a standing vote.
+        """
+        if not isinstance(message_id, str) or not message_id:
+            return None
+        inbox = getattr(self, "inbox", None)
+        if inbox is None:
+            return None
+        try:
+            stored = inbox.find(message_id, group=group_id)
+        except (OSError, ValueError):
+            return None
+        if stored is None:
+            return None
+        seq = stored.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int):
+            return None
+        return seq if seq > 0 else None
 
     def _record_retired_group_poll_unvote(
         self,
@@ -3471,6 +3512,7 @@ class TauNode:
         group_id: str,
         poll_target: Optional[Dict[str, Any]],
         unvote_sent_at: Optional[float],
+        unvote_seq: Optional[int] = None,
     ) -> None:
         """Mark this sender's retired-group withdrawal as stored.
 
@@ -3480,6 +3522,11 @@ class TauNode:
         of the stored copy, so a later withdrawal after an
         intervening vote records under its own later time (see
         :meth:`tau.mailbox.Mailbox.record_retired_group_poll_unvote`).
+        ``unvote_seq`` is the stored copy's inbox sequence: the
+        tally orders by (send time, sequence), so the marker must
+        carry the same tie-breaker — a vote at the same send time
+        but a later sequence is still standing, and an equal-time
+        marker must not suppress the withdrawal that follows it.
         Best-effort, like :meth:`_record_group_poll_identity`: the
         copy is already stored, so a mailbox failure is logged,
         never breaks the delivery.
@@ -3496,7 +3543,11 @@ class TauNode:
             return
         try:
             record_unvote(
-                sender_hash, group_id, poll_target, unvote_sent_at
+                sender_hash,
+                group_id,
+                poll_target,
+                unvote_sent_at,
+                unvote_seq,
             )
         except (OSError, ValueError, TypeError):
             log.warning(
@@ -3838,8 +3889,11 @@ class TauNode:
         ``retired_poll_unvote_duplicate`` instead.  The marker is
         recorded by the receipt paths only after the copy lands, so
         a failed append leaves no marker behind; and it is keyed by
-        the stored copy's send time, so a later withdrawal after an
-        intervening vote is a new withdrawal, not a repeat.
+        the stored copy's send time and inbox sequence, so a later
+        withdrawal after an intervening vote is a new withdrawal,
+        not a repeat — and a vote at the same send time but a later
+        sequence is still standing, so the marker never covers the
+        withdrawal that follows that vote.
         """
         try:
             target = clean_group_poll_target(poll_unvote)
@@ -4452,6 +4506,9 @@ class TauNode:
                                         "retired_poll_unvote_target"
                                     ),
                                     message.get("sent_at"),
+                                    self._stored_group_message_seq(
+                                        message_id, group["id"]
+                                    ),
                                 )
                             self._record_group_poll_identity(
                                 record, caller_hash
@@ -11581,6 +11638,9 @@ class TauNode:
                             pinned["id"],
                             pinned.get("retired_poll_unvote_target"),
                             message.get("sent_at"),
+                            self._stored_group_message_seq(
+                                message.get("id"), pinned["id"]
+                            ),
                         )
                     self._record_group_poll_identity(
                         record,

@@ -8558,6 +8558,85 @@ def test_retired_group_poll_unvote_second_withdrawal_after_revote_lands(
     )
 
 
+def test_retired_group_poll_unvote_equal_time_revote_does_not_block_withdrawal(
+    tmp_path,
+):
+    """An equal-time revote does not block the next withdrawal (Qodo
+    Warning 1 on #873): the author votes, withdraws under the retired
+    id, and votes again at the same send time — the second withdrawal
+    must land instead of being acknowledged as a duplicate of the
+    first, because the marker for the first withdrawal predates the
+    revote in (send time, sequence) order."""
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    first = _retired_poll_unvote_live(
+        node, author, author_hash, group_id, members,
+        message_id="retired-unvote-1", sent_at=1050.0,
+    )
+    assert first["ok"] is True
+    assert first["duplicate"] is False
+    # A revote at the same send time, standing later in history: a
+    # vote under a retired id is refused by every delivery path, so
+    # it is appended the way the store would hold it — the state the
+    # marker check must respect is a later-sequence equal-time vote
+    # in history, whatever delivered it.
+    node.inbox.append_group_message(
+        {
+            "from": author_hash,
+            "destination": author_hash,
+            "text": "voted: Sunday",
+            "sent_at": 1050.0,
+            "leg_sent_at": 1050.0,
+            "received_at": 1060.0,
+            "id": "retired-vote-2",
+            "kind": "group",
+            "group": group_id,
+            "group_name": "weekend",
+            "poll_vote": {
+                "target": {"author": author_hash, "sent_at": 1000.0},
+                "option": 1,
+            },
+        },
+        group=group_id,
+        author=author_hash,
+        sent_at=1050.0,
+        members=set(members),
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    # The revote stands: the first withdrawal no longer clears it.
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 1
+    )
+    second = _retired_poll_unvote_live(
+        node, author, author_hash, group_id, members,
+        message_id="retired-unvote-2", sent_at=1050.0,
+    )
+    assert second["ok"] is True
+    assert second["duplicate"] is False
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 2
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 0
+    )
+
+
 def test_retired_group_poll_unvote_competitor_copy_is_a_duplicate(
     tmp_path, monkeypatch
 ):
@@ -8576,7 +8655,13 @@ def test_retired_group_poll_unvote_competitor_copy_is_a_duplicate(
     calls = {"n": 0}
 
     def flaky_has(
-        sender, group, target, *, latest_vote_sent_at=None, now=None
+        sender,
+        group,
+        target,
+        *,
+        latest_vote_sent_at=None,
+        latest_vote_seq=None,
+        now=None,
     ):
         calls["n"] += 1
         if calls["n"] == 1:
@@ -8610,6 +8695,7 @@ def test_retired_group_poll_unvote_competitor_copy_is_a_duplicate(
             group,
             target,
             latest_vote_sent_at=latest_vote_sent_at,
+            latest_vote_seq=latest_vote_seq,
             now=now,
         )
 
