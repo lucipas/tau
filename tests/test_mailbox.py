@@ -2090,13 +2090,14 @@ def test_retired_group_poll_unvotes_persist_and_expire(tmp_path):
     recorded_at = time.time()
     assert (
         box.record_retired_group_poll_unvote(
-            sender, group, target, now=recorded_at
+            sender, group, target, 2500.0, now=recorded_at
         )
         is True
     )
     assert box.has_retired_group_poll_unvote(sender, group, target) is True
-    # Keyed by (sender, group, poll target): any other withdrawal is
-    # unaffected, and a malformed target never matches.
+    # Keyed by (sender, group, poll target, withdrawal time): any
+    # other withdrawal is unaffected, and a malformed target never
+    # matches.
     other_target = {"author": "bb" * 32, "sent_at": 101.0}
     assert (
         box.has_retired_group_poll_unvote(sender, group, other_target)
@@ -2111,7 +2112,35 @@ def test_retired_group_poll_unvotes_persist_and_expire(tmp_path):
     assert box.has_retired_group_poll_unvote(sender, group, {}) is False
     assert box.has_retired_group_poll_unvote(sender, group, "soon") is False
     assert (
-        box.record_retired_group_poll_unvote(sender, group, {}) is False
+        box.record_retired_group_poll_unvote(sender, group, {}, 2500.0)
+        is False
+    )
+    assert (
+        box.record_retired_group_poll_unvote(
+            sender, group, target, "soon"
+        )
+        is False
+    )
+    # The marker covers a repeat while no later vote exists for the
+    # poll — but a vote sent after the stored withdrawal rescues a
+    # later one, so the same marker does not cover it.
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender, group, target, latest_vote_sent_at=1050.0
+        )
+        is True
+    )
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender, group, target, latest_vote_sent_at=2600.0
+        )
+        is False
+    )
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender, group, target, latest_vote_sent_at="soon"
+        )
+        is False
     )
 
     # The marker survives a reload, and lifts once its retention ends.

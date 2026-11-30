@@ -3343,48 +3343,164 @@ class TauNode:
         except (OSError, ValueError, TypeError):
             return False
 
-    def _has_retired_group_poll_unvote(
+    def _retired_group_poll_unvote_state(
         self,
         group_id: str,
         sender: str,
-        target: Dict[str, Any],
-    ) -> bool:
-        """True when this sender already withdrew from this poll here.
+        poll_target: Dict[str, Any],
+    ) -> Tuple[bool, Optional[float]]:
+        """This sender's standing withdrawal for a retired-group poll.
 
+        Returns ``(withdrawn, latest_vote_sent_at)``: whether the
+        sender's latest word for this poll in this group's history
+        is already a withdrawal, and the send time of their latest
+        vote for it (or ``None`` when they have none on record).
         The same scan :meth:`_has_retired_group_poll` makes for the
-        poll itself, but for the withdrawal: a stored unvote record
-        under this group id, from this sender, naming the same poll
-        target.  It covers a repeat copy that arrived while the
-        durable marker (see
-        :meth:`_accept_retired_group_poll_unvote`) was still being
-        recorded — the marker is what survives inbox eviction, this
-        scan is what catches the copy that landed first.
+        poll itself, but for the sender's votes and withdrawals: the
+        tally's latest-word-wins rule (see
+        :func:`tau.group_polls._poll_tally`) is what decides whether
+        a new withdrawal changes anything — a withdrawal after an
+        intervening vote is a new withdrawal, not a repeat.  The
+        send time is the shared leg time, as the tally reads it: a
+        received record's ``sent_at``, a sent record's
+        ``leg_sent_at``.  A history that cannot be read fails closed
+        toward "not withdrawn": the durable marker still catches
+        the repeat.
         """
         inbox = getattr(self, "inbox", None)
         if inbox is None:
-            return False
+            return False, None
+        try:
+            target = clean_group_poll_target(poll_target)
+        except ProtocolError:
+            return False, None
         try:
             history = inbox.list_messages(
                 limit=None, group=group_id, direction=None
             )
         except (OSError, ValueError):
-            return False
+            return False, None
         sender = (sender or "").lower()
+        identity = (target["author"], target["sent_at"])
+        latest_vote: Optional[Tuple[float, int]] = None
+        latest_unvote: Optional[Tuple[float, int]] = None
         for record in history:
             if record.get("group") != group_id:
                 continue
-            unvote = record.get("poll_unvote")
-            if not isinstance(unvote, dict):
-                continue
-            if (unvote.get("author"), unvote.get("sent_at")) != (
-                target["author"],
-                target["sent_at"],
-            ):
-                continue
             if str(record.get("destination") or "").lower() != sender:
                 continue
+            sent_at = record.get("leg_sent_at", record.get("sent_at"))
+            if isinstance(sent_at, bool) or not isinstance(
+                sent_at, (int, float)
+            ):
+                continue
+            key = (float(sent_at), int(record.get("seq") or 0))
+            vote = record.get("poll_vote")
+            if isinstance(vote, dict):
+                vote_target = vote.get("target")
+                if isinstance(vote_target, dict) and (
+                    vote_target.get("author"),
+                    vote_target.get("sent_at"),
+                ) == identity:
+                    if latest_vote is None or key > latest_vote:
+                        latest_vote = key
+                continue
+            unvote = record.get("poll_unvote")
+            if isinstance(unvote, dict) and (
+                unvote.get("author"),
+                unvote.get("sent_at"),
+            ) == identity:
+                if latest_unvote is None or key > latest_unvote:
+                    latest_unvote = key
+        withdrawn = latest_unvote is not None and (
+            latest_vote is None or latest_unvote > latest_vote
+        )
+        return (
+            withdrawn,
+            latest_vote[0] if latest_vote is not None else None,
+        )
+
+    def _retired_group_poll_unvote_duplicate(
+        self,
+        sender_hash: str,
+        group_id: str,
+        poll_target: Dict[str, Any],
+    ) -> bool:
+        """True when this withdrawal was already stored for this poll.
+
+        The history scan says so when the sender's latest word for
+        the poll is already a withdrawal; the durable marker says so
+        when the stored copy itself was evicted from the capped
+        history (see :meth:`tau.mailbox.Mailbox.
+        has_retired_group_poll_unvote`).  A withdrawal after an
+        intervening vote is not a duplicate — the marker for the
+        earlier withdrawal predates that vote.  A missing mailbox, a
+        missing marker method, or a malformed target reads as not a
+        duplicate.
+        """
+        withdrawn, latest_vote = self._retired_group_poll_unvote_state(
+            group_id, sender_hash, poll_target
+        )
+        if withdrawn:
             return True
-        return False
+        mailbox = getattr(self, "mailbox", None)
+        if mailbox is None:
+            return False
+        has_unvote = getattr(
+            mailbox, "has_retired_group_poll_unvote", None
+        )
+        if has_unvote is None:
+            return False
+        try:
+            return bool(
+                has_unvote(
+                    sender_hash,
+                    group_id,
+                    poll_target,
+                    latest_vote_sent_at=latest_vote,
+                )
+            )
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def _record_retired_group_poll_unvote(
+        self,
+        sender_hash: str,
+        group_id: str,
+        poll_target: Optional[Dict[str, Any]],
+        unvote_sent_at: Optional[float],
+    ) -> None:
+        """Mark this sender's retired-group withdrawal as stored.
+
+        Called after the copy lands in history — never before, so a
+        failed or deferred append leaves no marker that could
+        acknowledge a retry as a duplicate — with the leg send time
+        of the stored copy, so a later withdrawal after an
+        intervening vote records under its own later time (see
+        :meth:`tau.mailbox.Mailbox.record_retired_group_poll_unvote`).
+        Best-effort, like :meth:`_record_group_poll_identity`: the
+        copy is already stored, so a mailbox failure is logged,
+        never breaks the delivery.
+        """
+        if poll_target is None:
+            return
+        mailbox = getattr(self, "mailbox", None)
+        if mailbox is None:
+            return
+        record_unvote = getattr(
+            mailbox, "record_retired_group_poll_unvote", None
+        )
+        if record_unvote is None:
+            return
+        try:
+            record_unvote(
+                sender_hash, group_id, poll_target, unvote_sent_at
+            )
+        except (OSError, ValueError, TypeError):
+            log.warning(
+                "Could not record retired-group poll unvote",
+                exc_info=True,
+            )
 
     def _record_group_poll_identity(
         self, record: Dict[str, Any], author_hash: str
@@ -3717,7 +3833,11 @@ class TauNode:
         plus a history scan for the same sender and target keep each
         distinct copy from occupying another slot in the capped
         received history — the returned record then carries
-        ``retired_poll_unvote_duplicate`` instead.
+        ``retired_poll_unvote_duplicate`` instead.  The marker is
+        recorded by the receipt paths only after the copy lands, so
+        a failed append leaves no marker behind; and it is keyed by
+        the stored copy's send time, so a later withdrawal after an
+        intervening vote is a new withdrawal, not a repeat.
         """
         try:
             target = clean_group_poll_target(poll_unvote)
@@ -3746,45 +3866,27 @@ class TauNode:
         # received history and eventually evict unrelated messages.
         # The durable marker survives inbox eviction; the history
         # scan covers a copy that landed while the marker was still
-        # being recorded.  A different member's withdrawal, or a
-        # withdrawal from another poll, never matches either check.
-        if self._has_retired_group_poll_unvote(
-            group_id, sender_hash, target
+        # being recorded.  A different member's withdrawal, a
+        # withdrawal from another poll, or a withdrawal after an
+        # intervening vote never matches either check.  The marker
+        # itself is recorded by the receipt paths only after the copy
+        # lands (see _handle_group_message / _deliver_collected), so
+        # a failed append leaves no marker behind to acknowledge a
+        # retry as a duplicate.
+        if self._retired_group_poll_unvote_duplicate(
+            sender_hash, group_id, poll_unvote
         ):
             retired["retired_poll_unvote_duplicate"] = True
             return retired
-        mailbox = getattr(self, "mailbox", None)
-        if mailbox is not None:
-            has_unvote = getattr(
-                mailbox, "has_retired_group_poll_unvote", None
-            )
-            if has_unvote is not None:
-                try:
-                    duplicate = bool(
-                        has_unvote(sender_hash, group_id, target)
-                    )
-                except (OSError, ValueError, TypeError):
-                    duplicate = False
-                if duplicate:
-                    retired["retired_poll_unvote_duplicate"] = True
-                    return retired
-            record_unvote = getattr(
-                mailbox, "record_retired_group_poll_unvote", None
-            )
-            if record_unvote is not None:
-                try:
-                    record_unvote(sender_hash, group_id, target)
-                except (OSError, ValueError, TypeError):
-                    log.warning(
-                        "Could not record retired-group poll unvote",
-                        exc_info=True,
-                    )
         # Transient marker on the returned copy (get_retired hands out
         # a fresh dict, so this never persists): the handlers rewrite
         # an unvote accepted this way to the canonical unvote, so a
         # removed member cannot smuggle a post in under the retired
         # id — see _handle_group_message / _deliver_collected.
+        # The cleaned target rides along so the handlers can record
+        # the marker after the append without re-deriving it.
         retired["retired_poll_unvote"] = True
+        retired["retired_poll_unvote_target"] = target
         return retired
 
     def _accept_group_message(
@@ -4281,6 +4383,19 @@ class TauNode:
                             # it, and the sender is told it is a
                             # duplicate so it is not retried.
                             duplicate = True
+                        elif group.get("retired_poll_unvote") and (
+                            self._retired_group_poll_unvote_duplicate(
+                                caller_hash,
+                                group["id"],
+                                group.get("retired_poll_unvote_target"),
+                            )
+                        ):
+                            # A competing delivery stored this
+                            # withdrawal after the pre-check: the
+                            # transaction reloaded the mailbox, so this
+                            # reads the current on-disk state — answer
+                            # duplicate instead of a second copy.
+                            duplicate = True
                         else:
                             pending = self.mailbox.pending_group_edit(
                                 caller_hash,
@@ -4320,6 +4435,22 @@ class TauNode:
                                 members=set(group.get("members") or []),
                             )
                             self.mailbox.mark_seen(message_id)
+                            if group.get("retired_poll_unvote"):
+                                # The withdrawal is stored: mark it
+                                # now, next to mark_seen — recording
+                                # it here, after the append succeeds,
+                                # keeps a failed append retryable
+                                # instead of acknowledged as a
+                                # duplicate of a copy that never
+                                # landed.
+                                self._record_retired_group_poll_unvote(
+                                    caller_hash,
+                                    group["id"],
+                                    group.get(
+                                        "retired_poll_unvote_target"
+                                    ),
+                                    message.get("sent_at"),
+                                )
                             self._record_group_poll_identity(
                                 record, caller_hash
                             )
@@ -11354,6 +11485,24 @@ class TauNode:
                         )
                     if self.mailbox.is_seen(message["id"]):
                         return False
+                    if pinned.get("retired_poll_unvote") and (
+                        self._retired_group_poll_unvote_duplicate(
+                            sender
+                            if isinstance(sender, str)
+                            else "",
+                            pinned["id"],
+                            pinned.get("retired_poll_unvote_target"),
+                        )
+                    ):
+                        # A competing delivery stored this withdrawal
+                        # after the pre-check: ack without storing a
+                        # second copy.
+                        log.info(
+                            "Dropping duplicate relayed retired-group "
+                            "poll unvote %s",
+                            message["id"],
+                        )
+                        return False
                     if self.mailbox.is_group_retracted(
                         message.get("from")
                         if isinstance(message.get("from"), str)
@@ -11416,6 +11565,20 @@ class TauNode:
                         members=set(pinned.get("members") or []),
                     )
                     self.mailbox.mark_seen(message["id"])
+                    if pinned.get("retired_poll_unvote"):
+                        # The withdrawal is stored: mark it now, next
+                        # to mark_seen — recording it here, after the
+                        # append succeeds, keeps a failed append
+                        # retryable instead of acknowledged as a
+                        # duplicate of a copy that never landed.
+                        self._record_retired_group_poll_unvote(
+                            sender
+                            if isinstance(sender, str)
+                            else "",
+                            pinned["id"],
+                            pinned.get("retired_poll_unvote_target"),
+                            message.get("sent_at"),
+                        )
                     self._record_group_poll_identity(
                         record,
                         message.get("from")

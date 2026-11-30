@@ -208,28 +208,40 @@ def _group_retraction_key(
 
 
 def _retired_group_poll_unvote_key(
-    sender_hash: str, group_id: str, author_hash: str, sent_at: float
+    sender_hash: str,
+    group_id: str,
+    author_hash: str,
+    sent_at: float,
+    unvote_sent_at: float,
 ) -> str:
-    """One flat key for a retired-group unvote: (sender, group, poll target).
+    """One flat key for a retired-group unvote.
 
-    The poll target is the poll author's hash plus the poll's shared
-    send time, so one key names one member's withdrawal from one poll
-    in one retired group — another member's withdrawal, another poll,
-    or another group never collides.  The float is keyed by repr so
-    the exact value a sender signed round-trips through the marker
-    store (see :func:`_group_retraction_key`).
+    (sender, group, poll target, withdrawal time): the poll target
+    is the poll author's hash plus the poll's shared send time, so
+    one key names one member's withdrawal from one poll in one
+    retired group — another member's withdrawal, another poll, or
+    another group never collides — and the withdrawal time is the
+    leg send time of the stored copy, so a later withdrawal after
+    an intervening vote records under its own later time instead
+    of being mistaken for a repeat of the earlier one.  Both floats
+    are keyed by repr so the exact values a sender signed round-trip
+    through the marker store (see :func:`_group_retraction_key`).
     """
-    return f"{sender_hash}:{group_id}:{author_hash}:{float(sent_at)!r}"
+    return (
+        f"{sender_hash}:{group_id}:{author_hash}:{float(sent_at)!r}"
+        f":{float(unvote_sent_at)!r}"
+    )
 
 
 def _retired_group_poll_unvote_key_for(
-    sender_hash: Any, group_id: Any, target: Any
+    sender_hash: Any, group_id: Any, target: Any, unvote_sent_at: Any
 ) -> Optional[str]:
     """The marker key for a retired-group unvote, or ``None``.
 
     The target must be a cleaned poll target — a dict carrying the
-    poll author's hash and the poll's shared send time.  Anything
-    else cannot name a withdrawal and never matches a marker.
+    poll author's hash and the poll's shared send time — and the
+    withdrawal time must be numeric.  Anything else cannot name a
+    withdrawal and never matches a marker.
     """
     if not isinstance(sender_hash, str) or not isinstance(group_id, str):
         return None
@@ -245,6 +257,34 @@ def _retired_group_poll_unvote_key_for(
             group_id.lower(),
             author.lower(),
             float(sent_at),
+            float(unvote_sent_at),
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _retired_group_poll_unvote_prefix(
+    sender_hash: Any, group_id: Any, target: Any
+) -> Optional[str]:
+    """The key prefix shared by one withdrawal's markers, or ``None``.
+
+    One withdrawal can hold several markers — one per withdrawal
+    time — so a duplicate check scans this prefix instead of one
+    key (see :meth:`Mailbox.has_retired_group_poll_unvote`).  A
+    malformed target never matches a marker.
+    """
+    if not isinstance(sender_hash, str) or not isinstance(group_id, str):
+        return None
+    if not isinstance(target, dict):
+        return None
+    author = target.get("author")
+    sent_at = target.get("sent_at")
+    if not isinstance(author, str):
+        return None
+    try:
+        return (
+            f"{sender_hash.lower()}:{group_id.lower()}:{author.lower()}"
+            f":{float(sent_at)!r}:"
         )
     except (TypeError, ValueError, OverflowError):
         return None
@@ -3712,23 +3752,29 @@ class Mailbox:
         sender_hash: str,
         group_id: str,
         target: Dict[str, Any],
+        unvote_sent_at: float,
         *,
         now: Optional[float] = None,
     ) -> bool:
         """Remember a withdrawal accepted under a retired group id.
 
         The marker is keyed by the withdrawal's logical identity —
-        (sender, group, poll target) — so a repeat copy of the same
-        withdrawal with a fresh wire id is acknowledged without
-        appending another record (see
-        :meth:`has_retired_group_poll_unvote`).  It lives for the
-        possible arrival lifetime of a duplicate copy
+        (sender, group, poll target) — plus the leg send time of the
+        stored copy, so a repeat copy of the same withdrawal with a
+        fresh wire id is acknowledged without appending another
+        record (see :meth:`has_retired_group_poll_unvote`), while a
+        later withdrawal after an intervening vote records under its
+        own later time and is not mistaken for a repeat.  It lives
+        for the possible arrival lifetime of a duplicate copy
         (RETIRED_GROUP_POLL_UNVOTE_RETENTION), like a retraction
         marker.  Recording the same withdrawal again refreshes its
         expiry.  Returns False when the identity cannot be formed (a
-        non-hex sender or group, or a malformed target).
+        non-hex sender or group, a malformed target, or a non-numeric
+        withdrawal time).
         """
-        key = _retired_group_poll_unvote_key_for(sender_hash, group_id, target)
+        key = _retired_group_poll_unvote_key_for(
+            sender_hash, group_id, target, unvote_sent_at
+        )
         if key is None:
             return False
         timestamp = now if now is not None else time.time()
@@ -3778,22 +3824,50 @@ class Mailbox:
         group_id: str,
         target: Dict[str, Any],
         *,
+        latest_vote_sent_at: Optional[float] = None,
         now: Optional[float] = None,
     ) -> bool:
         """True when a live unvote marker covers this withdrawal.
 
-        An expired marker reads as absent even before :meth:`prune`
-        sweeps it away; a marker for another sender, group, or poll
-        target never matches.  A malformed target cannot match a
-        recorded marker.
+        A marker covers the withdrawal when the copy it recorded is
+        at least as new as the sender's latest vote for the poll: a
+        repeat copy with no vote since the stored withdrawal is a
+        duplicate, while a withdrawal after an intervening vote is
+        not — the marker for the earlier withdrawal predates that
+        vote.  With no vote on record any live marker for the
+        withdrawal counts.  An expired marker reads as absent even
+        before :meth:`prune` sweeps it away; a marker for another
+        sender, group, or poll target never matches.  A malformed
+        target, or a non-numeric vote time, cannot match a recorded
+        marker.
         """
-        key = _retired_group_poll_unvote_key_for(sender_hash, group_id, target)
-        if key is None:
+        prefix = _retired_group_poll_unvote_prefix(
+            sender_hash, group_id, target
+        )
+        if prefix is None:
+            return False
+        try:
+            vote_at = (
+                float(latest_vote_sent_at)
+                if latest_vote_sent_at is not None
+                else None
+            )
+        except (TypeError, ValueError, OverflowError):
             return False
         with self._lock:
             timestamp = now if now is not None else time.time()
-            until = self._retired_group_poll_unvotes.get(key)
-            return until is not None and timestamp < float(until)
+            for key, until in self._retired_group_poll_unvotes.items():
+                if not key.startswith(prefix):
+                    continue
+                if timestamp >= float(until):
+                    continue
+                try:
+                    unvote_at = float(key.rsplit(":", 1)[1])
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if vote_at is None or unvote_at >= vote_at:
+                    return True
+            return False
 
     # -- sent-retraction markers -------------------------------------------
 
