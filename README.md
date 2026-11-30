@@ -423,7 +423,7 @@ Global options may appear before or after the command:
 | `tau scheduled-files cancel ID` | Drop a scheduled file before it sends (deletes its staged bytes) |
 | `tau send --to PEER TEXT --poll-options A B` | Ask a question with 2–8 options in a DM (the poll renders with its tally in `tau messages` and the console) |
 | `tau vote --to PEER POLL OPTION` | Vote on a DM poll (option number or exact text; one standing vote per voter, latest wins) |
-| `tau unvote --to PEER POLL` | Withdraw your vote on a DM poll (refuses a closed poll, or when you have no standing vote) |
+| `tau unvote --to PEER POLL` | Withdraw your vote on a DM poll (refuses a closed poll, or when you have no standing vote; a peer running a version from before DM unvotes shows it as a plain "withdrew vote" message and keeps counting the vote until it upgrades) |
 | `tau close-poll --to PEER POLL` | Close a DM poll you created (freezes the tally; only the creator can close it) |
 | `tau ping --to PEER` | Check reachability and measure round-trip time |
 | `tau info --to PEER` | Fetch a remote node's information |
