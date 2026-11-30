@@ -21239,10 +21239,10 @@ def _beacon_line(beacon: Any, now: Optional[float] = None) -> str:
 
 
 def _broadcast_beacon_outcome(update: Dict[str, Any]) -> str:
-    """The first-update wording for a broadcast beacon start.
+    """The first-update wording for a broadcast or group beacon start.
 
-    A broadcast result carries no top-level ``queued`` flag — the
-    outcome lives on its per-member ``results`` legs — so derive
+    A broadcast or group result carries no top-level ``queued`` flag
+    — the outcome lives on its per-member ``results`` legs — so derive
     it from them: every leg delivered means sent, a queued leg
     (and nothing failed) means queued, every leg failed means
     failed, and a mix of delivered and failed is partially sent.
@@ -21358,7 +21358,9 @@ def cmd_beacon_start(args: argparse.Namespace) -> int:
     )
     outcome = (
         _broadcast_beacon_outcome(update)
-        if summary.get("target_kind") == "broadcast"
+        if summary.get("target_kind") in ("broadcast", "group")
+        else "failed"
+        if update.get("ok") is False
         else "queued"
         if update.get("queued")
         else "sent"

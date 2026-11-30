@@ -25,7 +25,7 @@ from tau.dm_requests import DmRequest
 from tau.identity import destination_hash
 from tau.inbox import Inbox
 from tau.mailbox import Mailbox, open_message, seal_message
-from tau.node import NodeError, TauNode
+from tau.node import NodeError, PeerRefusedError, TauNode
 from tau.peers import Peer, PeerRegistry
 from tau.protocol import (
     APP_NAME,
@@ -422,6 +422,35 @@ def test_node_send_beacon_update_sends_marker_and_advances(tmp_path, monkeypatch
     # The next update carries sequence 2.
     node.send_beacon_update(beacon, now=NOW + BEACON_UPDATE_INTERVAL)
     assert calls[1][2]["beacon"]["seq"] == 2
+
+
+def test_node_send_beacon_update_refusal_advances_and_reports_failed(
+    tmp_path, monkeypatch
+):
+    node = make_node(tmp_path)
+    peer = make_peer()
+    node.registry.upsert(
+        peer.destination_hash, peer.public_key, name=peer.name, now=1.0
+    )
+    beacon = node.start_beacon("alice", PIN, now=NOW)
+
+    def refused_send(target, text, **kwargs):
+        raise PeerRefusedError("peer rejected the request: unavailable")
+
+    monkeypatch.setattr(node, "send_message", refused_send)
+    result = node.send_beacon_update(beacon, now=NOW)
+    assert result == {
+        "ok": False,
+        "refused": True,
+        "error": "peer rejected the request: unavailable",
+    }
+    # The schedule advances like a queued update: a refusal is
+    # terminal, so the beacon must not stay due and retry the same
+    # refusal every mail-loop round.
+    assert beacon.updates_sent == 1
+    assert beacon.next_update_at == NOW + BEACON_UPDATE_INTERVAL
+    stored = load_beacons(node.config.beacons_path)
+    assert stored.get(beacon.id).updates_sent == 1
 
 
 def test_node_send_beacon_update_coarse_and_file(tmp_path, monkeypatch):

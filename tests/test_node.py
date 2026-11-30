@@ -698,6 +698,31 @@ def test_send_message_records_nothing_when_peer_refuses(tmp_path, monkeypatch):
     assert len(node.inbox) == 0
 
 
+def test_send_message_block_list_refusal_is_not_queued(tmp_path, monkeypatch):
+    node = make_node(tmp_path)
+    peer = make_peer()
+    node.registry.upsert(
+        peer.destination_hash, peer.public_key, name=peer.name, now=1.0
+    )
+
+    def _unavailable(*args, **kwargs):
+        # The block-list drops silently with the generic "unavailable"
+        # code, which _request raises as a plain PeerRefusedError —
+        # not NotAllowedError.
+        raise PeerRefusedError("peer rejected the request: unavailable")
+
+    monkeypatch.setattr(node, "_request", _unavailable)
+    with pytest.raises(PeerRefusedError):
+        node.send_message("alice", "hello")
+    # A refusal is final, whichever code carried it: nothing is
+    # queued for retry until TTL, and no sent record lingers as a
+    # message that never went anywhere — so a caller counting queued
+    # as delivered (the DM poll-close sweep) cannot mistake the
+    # refused message for a sent one.
+    assert node.mailbox.outbox_list() == []
+    assert len(node.inbox) == 0
+
+
 def _group_reaction_node(tmp_path):
     """A node with a signing identity and a crew group to react in."""
     import types
