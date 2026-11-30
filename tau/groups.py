@@ -1933,6 +1933,23 @@ class GroupStore:
                 ids.append(pred["id"] if pred is not None else str(pred_id).lower())
             return ids
 
+    def lineage_for(self, group_id: str) -> List[str]:
+        """The verified rename lineage containing *group_id*.
+
+        A poll posted under a predecessor id tallies votes recorded
+        under the successor id, so the lineage must be found from
+        either end: a live id resolves through :meth:`lineage`, a
+        retired id through its live successor first.  An id with no
+        live successor stands alone, like an unknown id in
+        :meth:`lineage` — the group may have been deleted, its
+        successor never learned, or its record may predate the
+        evidence that verifies the link.
+        """
+        live = self.successor(group_id)
+        if live is not None:
+            return self.lineage(live["id"])
+        return [group_id]
+
     def record_imported_lineage(self, group_id: str, entries: Any) -> int:
         """Record rename-lineage evidence restored from a group export.
 

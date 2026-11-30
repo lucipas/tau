@@ -13655,14 +13655,30 @@ class WebBridge:
         inbox = getattr(self.node, "inbox", None)
         if inbox is None or not group_ids:
             return {}
+        groups = getattr(self.node, "groups", None)
+        lineages = None
+        read_ids = sorted(group_ids)
+        if groups is not None:
+            # A poll posted under a predecessor id tallies votes
+            # recorded under its successor: read the whole verified
+            # lineage, or a post-rename withdrawal never clears the
+            # vote in the feed.
+            lineages = {
+                gid: groups.lineage_for(gid) for gid in sorted(group_ids)
+            }
+            read_ids = sorted(
+                {gid for lineage in lineages.values() for gid in lineage}
+            )
         try:
             history = inbox.list_messages(
-                limit=None, group=sorted(group_ids), direction=None
+                limit=None, group=read_ids, direction=None
             )
         except Exception:  # pragma: no cover - defensive
             return {}
         own_hash = self._own_hash()
-        attach_group_poll_tallies(history, own_hash=own_hash)
+        attach_group_poll_tallies(
+            history, own_hash=own_hash, lineages=lineages
+        )
         by_wire: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for record in history:
             if (

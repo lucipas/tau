@@ -19836,6 +19836,34 @@ def test_messages_overlays_group_poll_tally(bridge, node):
     }
 
 
+def test_messages_overlays_group_poll_tally_across_rename(bridge, node):
+    # The console feed is the other display path in #875: carol's
+    # vote was cast under the old id and withdrawn under the successor,
+    # so the poll posted under the old id must read cleared.
+    group_id = _seed_group_poll(node, bridge)
+    renamed = node.groups.rename(group_id, "road trip", created_by=PEER_HASH)
+    unvote = {
+        "from": "carol",
+        "destination": CAROL_HASH,
+        "text": "withdrew vote",
+        "kind": "group",
+        "group": renamed["id"],
+        "group_name": "road trip",
+        "sent_at": 115.0,
+        "received_at": 116.0,
+        "id": "wire-unvote",
+        "poll_unvote": {"author": PEER_HASH, "sent_at": 100.0},
+    }
+    node.inbox.append(dict(unvote))
+    bridge.record_inbound(dict(unvote), publish=False)
+    entries = bridge.messages()
+    poll = next(entry for entry in entries if entry.get("wire_id") == "wire-poll")
+    assert poll["poll"]["total"] == 0
+    assert poll["poll"]["counts"] == [0, 0]
+    assert poll["poll"]["voters"] == []
+    assert poll["poll"]["my_vote"] is None
+
+
 def test_group_send_with_poll_options_posts_poll(bridge, node):
     status, _, payload = _json(
         bridge,

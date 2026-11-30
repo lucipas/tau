@@ -794,6 +794,42 @@ def test_group_store_successor_ignores_foreign_lineage_claim(tmp_path):
     assert store.successor(group["id"]) == grown
 
 
+def test_group_store_lineage_for_resolves_predecessor_through_successor(tmp_path):
+    # The display tally needs the lineage from either end: a poll
+    # posted under a predecessor id must tally votes recorded under
+    # the successor, so lineage_for finds the live successor first
+    # and then the verified lineage.  An unknown id stands alone.
+    store = GroupStore(tmp_path / "groups.json")
+    group = store.create("weekend", [OWN_HASH, OTHER_HASH], created_by=OWN_HASH)
+    renamed = store.rename(group["id"], "road trip", created_by=OWN_HASH)
+    assert store.lineage_for(renamed["id"]) == [renamed["id"], group["id"]]
+    assert store.lineage_for(group["id"]) == [renamed["id"], group["id"]]
+    unknown = generate_group_id()
+    assert store.lineage_for(unknown) == [unknown]
+
+
+def test_group_store_lineage_for_ignores_foreign_lineage_claim(tmp_path):
+    # The same creator check as successor(): a foreign group that
+    # names this id in renamed_from must not lend its lineage to
+    # the predecessor, or its votes would count toward this poll.
+    store = GroupStore(tmp_path / "groups.json")
+    group = store.create("weekend", [OWN_HASH, OTHER_HASH], created_by=OWN_HASH)
+    foreign = store.record(
+        derive_group_id(STRANGER_HASH, "other", [STRANGER_HASH, THIRD_HASH]),
+        "other",
+        [STRANGER_HASH, THIRD_HASH],
+        creator=STRANGER_HASH,
+        sender=STRANGER_HASH,
+        renamed_from=[group["id"]],
+    )
+    assert foreign is not None
+    grown = store.update_members(
+        group["id"], [OWN_HASH, OTHER_HASH, THIRD_HASH], created_by=OWN_HASH
+    )
+    assert store.lineage_for(group["id"]) == [grown["id"], group["id"]]
+    assert foreign["id"] not in store.lineage_for(group["id"])
+
+
 def test_group_store_set_topic(tmp_path):
     store = GroupStore(tmp_path / "groups.json")
     group = store.create("weekend", [OWN_HASH, OTHER_HASH], created_by=OWN_HASH)
