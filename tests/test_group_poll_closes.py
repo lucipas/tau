@@ -420,6 +420,29 @@ def test_close_due_group_polls_drops_a_missing_poll_with_a_close_under_successor
     assert load_group_poll_closes(path) == {}
 
 
+def test_close_due_group_polls_drops_close_under_own_id_when_lineage_drops_it(
+    tmp_path, monkeypatch
+):
+    # lineage_for resolves through the live successor, whose
+    # renamed_from is capped at MAX_RENAME_LINEAGE: the entry's own
+    # id can drop out of the lineage. A close recorded under that
+    # id must still drop the schedule, or it re-sends a second close.
+    path = tmp_path / "group-poll-closes.json"
+    schedule_group_poll_close(path, GROUP_ID, OWN_HASH, 1000.0, 2000.0, now=1000.0)
+    node = _FakeNode(tmp_path)
+    node.groups = _renamed_groups()
+    # The successor's renamed_from no longer names GROUP_ID (capped
+    # lineage): lineage_for returns only the live id.
+    monkeypatch.setattr(node.groups, "lineage_for", lambda group_id: [NEW_GROUP_ID])
+    _seed_poll(node)
+    node.inbox.append(_close_record())
+
+    result = close_due_group_polls(path, node, now=2500.0)
+    assert result == {"closed": 0, "dropped": 1, "kept": 0}
+    assert node.send_calls == []
+    assert load_group_poll_closes(path) == {}
+
+
 def test_close_due_group_polls_drops_a_group_that_is_gone(tmp_path):
     path = tmp_path / "group-poll-closes.json"
     schedule_group_poll_close(path, GROUP_ID, OWN_HASH, 1000.0, 2000.0, now=1000.0)

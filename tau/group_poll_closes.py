@@ -374,6 +374,12 @@ def _find_poll(
         if groups is not None
         else [entry["group"]]
     )
+    # lineage_for resolves through the live successor, whose
+    # renamed_from is capped at MAX_RENAME_LINEAGE: the entry's own
+    # id can drop out of the lineage, and then the poll and a close
+    # recorded under it are filtered out of the history below.
+    if entry["group"] not in group_ids:
+        group_ids = [entry["group"], *group_ids]
     history = node.inbox.list_messages(
         limit=None, group=group_ids, direction=None
     )
