@@ -40,13 +40,12 @@ is in-memory, keyed by schedule file and poll key, so the schedule
 file keeps its shape; a restart simply retries at the base delay
 again.  Backoff only spaces retries: the close keeps its original
 deadline, so it still fires at the time it was scheduled for, and a
-close that lands or is dropped clears its backoff.
-
-The retries are bounded: a close still reaching no peer
-``DM_CLOSE_MAX_RETRY_SECONDS`` (the 30-day mail TTL, the outbox's own
-delivery window) after its deadline is dropped with a logged warning,
-so a peer that never answers cannot keep the sweep sending forever.
-The bound is checked after each failed attempt.
+close that lands or is dropped clears its backoff.  The cap is a
+spacing, not a give-up: like the Tan and group closes this mirrors,
+the close keeps retrying at the capped delay until it lands or is
+dropped, because a close that stops retrying would leave the poll
+open past its deadline — and the outbox already tolerates week-long
+delivery windows, so a one-day give-up would be incoherent with it.
 """
 
 from __future__ import annotations
@@ -72,7 +71,6 @@ from .poll_closes import (
     CLOSE_RETRY_MAX_DELAY_SECONDS,
     MAX_POLL_CLOSE_AFTER,
 )
-from .protocol import MAX_MAIL_TTL
 from .util import atomic_write_json, ensure_dir
 
 log = logging.getLogger(__name__)
@@ -191,30 +189,6 @@ def _close_backoff_until(
     """When *key* may next be retried, or None when not backing off."""
     entry = _CLOSE_BACKOFF.get(_backoff_key(path, key))
     return entry[1] if entry is not None else None
-
-
-def _record_failure_or_give_up(
-    path: Union[str, Path],
-    key: str,
-    entry: Dict[str, Any],
-    at: float,
-) -> bool:
-    """Back off a failed close; drop it once it is past the retry bound.
-
-    Returns True when the schedule was dropped (the close gave up),
-    False when it stays scheduled for a later attempt.
-    """
-    _record_close_failure(path, key, at)
-    if at - entry["close_at"] < DM_CLOSE_MAX_RETRY_SECONDS:
-        return False
-    log.warning(
-        "Giving up on scheduled DM poll close for %s: it reached no "
-        "peer within %d days of its deadline",
-        key,
-        int(DM_CLOSE_MAX_RETRY_SECONDS // 86400),
-    )
-    drop_dm_poll_close(path, entry["peer"], entry["author"], entry["sent_at"])
-    return True
 
 
 def load_dm_poll_closes(
@@ -520,9 +494,9 @@ def close_due_dm_polls(
     keeps its schedule — the next pass re-sends it — but not on the
     very next pass: each failed attempt backs off (30s, 60s, 120s,
     ... up to 30 minutes), and the close is skipped until its next
-    attempt time.  The retries are bounded: a close still unsent
-    ``DM_CLOSE_MAX_RETRY_SECONDS`` after its deadline is dropped
-    with a warning, so it cannot send forever.  A close
+    attempt time.  The backoff is a spacing, not a give-up: the
+    close keeps retrying at the capped delay until it lands or is
+    dropped, like the Tan and group closes this mirrors.  A close
     cut short by the pass budget or stop is not a failure: it
     carries no backoff, so the next pass retries it straight away.
     A corrupt schedule file logs a warning and closes nothing, so
@@ -569,10 +543,8 @@ def close_due_dm_polls(
             # wall clock: ``due_dm_poll_closes`` reads backoff
             # against the same ``now``, so a failure stamped in
             # another frame would never become due again under it.
-            if _record_failure_or_give_up(path, key, entry, at):
-                dropped += 1
-            else:
-                kept += 1
+            _record_close_failure(path, key, at)
+            kept += 1
             continue
         if entry["author"] != (own_hash or "").lower():
             # Only the poll's creator may close it; a schedule for
@@ -646,10 +618,8 @@ def close_due_dm_polls(
                 key,
                 exc,
             )
-            if _record_failure_or_give_up(path, key, entry, at):
-                dropped += 1
-            else:
-                kept += 1
+            _record_close_failure(path, key, at)
+            kept += 1
             continue
         except Exception:  # noqa: BLE001 - a failed close retries
             log.warning(
@@ -657,10 +627,8 @@ def close_due_dm_polls(
                 key,
                 exc_info=True,
             )
-            if _record_failure_or_give_up(path, key, entry, at):
-                dropped += 1
-            else:
-                kept += 1
+            _record_close_failure(path, key, at)
+            kept += 1
             continue
         if outcome == "kept":
             log.warning(
@@ -668,10 +636,8 @@ def close_due_dm_polls(
                 "keeping it queued",
                 key,
             )
-            if _record_failure_or_give_up(path, key, entry, at):
-                dropped += 1
-            else:
-                kept += 1
+            _record_close_failure(path, key, at)
+            kept += 1
             continue
         drop_dm_poll_close(
             path, entry["peer"], entry["author"], entry["sent_at"]
@@ -685,18 +651,6 @@ def close_due_dm_polls(
 
 __all__ = [
     "CLOSE_PASS_BUDGET_SECONDS",
-    "DM_CLOSE_LEG_TIMEOUT_SECONDS",
-    "MAX_POLL_CLOSE_AFTER",
-    "DmPollClosesError",
-    "close_due_dm_polls",
-    "drop_dm_poll_close",
-    "due_dm_poll_closes",
-    "dm_poll_close_key",
-    "load_dm_poll_closes",
-    "save_dm_poll_closes",
-    "schedule_dm_poll_close",
-]
-CONDS",
     "DM_CLOSE_LEG_TIMEOUT_SECONDS",
     "MAX_POLL_CLOSE_AFTER",
     "DmPollClosesError",
