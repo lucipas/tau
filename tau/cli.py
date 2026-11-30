@@ -263,6 +263,10 @@ from .profile import (
     resolve_avatar,
     save_local_profile,
 )
+from .dm_poll_closes import (
+    DmPollClosesError,
+    schedule_dm_poll_close,
+)
 from .group_poll_closes import (
     GroupPollClosesError,
     schedule_group_poll_close,
@@ -773,6 +777,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="OPTION",
         help="post the message as a poll question with 2-8 options",
+    )
+    send.add_argument(
+        "--close-after",
+        metavar="DURATION",
+        help="close the poll by itself this long after it goes out "
+        "(e.g. 30s, 5m, 2h, 7d; at most 7d — only with --poll-options, "
+        "cannot be combined with --delay)",
     )
     send.add_argument(
         "--wait",
@@ -17052,6 +17063,25 @@ def cmd_send(args: argparse.Namespace) -> int:
         except PostError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+    close_after_seconds = 0.0
+    close_after_text = getattr(args, "close_after", None)
+    if close_after_text is not None:
+        if poll_options is None:
+            print(
+                "error: --close-after needs --poll-options — only a poll "
+                "closes by itself",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            close_after_seconds = _parse_duration(
+                close_after_text,
+                flag="--close-after",
+                max_seconds=MAX_POLL_CLOSE_AFTER,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     # Validate the pin before reading the message, so an invalid
     # --location fails at once instead of blocking on stdin.
     location = _location_from_args(args)
@@ -17071,9 +17101,24 @@ def cmd_send(args: argparse.Namespace) -> int:
     except ProtocolError as exc:
         raise NodeError(str(exc)) from exc
     expires_at = None
+    expire_seconds = None
     expire_text = getattr(args, "expire", None)
     if expire_text is not None:
-        expires_at = time.time() + _parse_duration(expire_text)
+        expire_seconds = _parse_duration(expire_text)
+        expires_at = time.time() + expire_seconds
+    if (
+        close_after_text is not None
+        and expire_seconds is not None
+        and close_after_seconds >= expire_seconds
+    ):
+        # An expired poll is purged from the recipient's inbox, so a
+        # close due after its expiry would have no poll to show closed.
+        print(
+            "error: --close-after must be shorter than --expire — the "
+            "poll would expire before it closes",
+            file=sys.stderr,
+        )
+        return 2
     send_after = None
     delay_text = getattr(args, "delay", None)
     if delay_text is not None:
@@ -17092,6 +17137,17 @@ def cmd_send(args: argparse.Namespace) -> int:
             )
             return 2
         send_after = time.time() + delay
+        if close_after_text is not None:
+            # A delayed poll is queued in the outbox and only exists
+            # once it goes out, so its close cannot be registered at
+            # schedule time — like the group rule, refuse the
+            # combination outright.
+            print(
+                "error: --close-after cannot be combined with --delay — "
+                "a delayed poll only exists once it goes out",
+                file=sys.stderr,
+            )
+            return 2
         if expires_at is not None and send_after >= expires_at:
             print(
                 "error: --delay must be shorter than --expire — the "
@@ -17128,7 +17184,113 @@ def cmd_send(args: argparse.Namespace) -> int:
             poll_options=poll_options,
         )
 
-    return _report_send_results(args, results, reply_ids, expires_at)
+    close_ats: List[float] = []
+    if close_after_text is not None:
+        close_ats = _register_dm_poll_close(
+            config, results, close_after_seconds
+        )
+    code = _report_send_results(args, results, reply_ids, expires_at)
+    if close_ats and not _json_mode(args):
+        print(f"  closes {_ago(close_after_seconds)} after it goes out")
+    return code
+
+
+def _register_dm_poll_close(
+    config: TauConfig,
+    results: List[Dict[str, Any]],
+    close_after_seconds: float,
+) -> List[float]:
+    """Schedule the close for each just-posted DM poll leg.
+
+    The close registers once the poll exists — its identity is the
+    peer, this node's hash, and the wire send time the sent record
+    carries under ``leg_sent_at`` — so a send that reached no peer
+    registers nothing: there is no poll to close.  The deadline
+    counts from the poll's send time, not from when the command
+    returns: a slow send must not push the close past the deadline.
+    A schedule that cannot be recorded warns instead of failing the
+    command: the poll is already posted, and dropping it would lose
+    the question, not just the deadline.  Each registered close is
+    also stamped on its result as ``close_at``, so JSON output
+    carries it.  Returns the close times that were registered.
+    """
+    registered: List[float] = []
+    own_hash = _own_destination_hash(config)
+    if own_hash is None:
+        print(
+            "warning: could not schedule the poll close: this node has "
+            "no identity",
+            file=sys.stderr,
+        )
+        return registered
+    inbox = Inbox(config.inbox_path)
+    for result in results:
+        # A poll that went out or is still queued for the peer counts:
+        # a queued poll keeps delivered False until it lands, but its
+        # close must still be scheduled.  Only a failed send, or one
+        # neither queued nor delivered, has no poll to close.
+        if not result.get("ok", True):
+            continue
+        if result.get("delivered") is False and not result.get("queued"):
+            continue
+        message_id = result.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            print(
+                "warning: could not schedule the poll close: the send "
+                "did not report its message id",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            record = inbox.resolve(message_id)
+        except ValueError:
+            print(
+                "warning: could not schedule the poll close: the sent "
+                "poll is not in the inbox",
+                file=sys.stderr,
+            )
+            continue
+        peer = record.get("destination")
+        sent_at = record.get("leg_sent_at")
+        if not isinstance(peer, str) or not peer:
+            print(
+                "warning: could not schedule the poll close: the sent "
+                "poll names no peer",
+                file=sys.stderr,
+            )
+            continue
+        if isinstance(sent_at, bool) or not isinstance(sent_at, (int, float)):
+            print(
+                "warning: could not schedule the poll close: the sent "
+                "poll reports no send time",
+                file=sys.stderr,
+            )
+            continue
+        close_at = float(sent_at) + close_after_seconds
+        try:
+            # allow_due: a deadline that passed while the poll was
+            # going out is kept for the close sweep, which closes
+            # it, rather than dropping the close for a poll that was
+            # just posted.
+            registered.append(
+                schedule_dm_poll_close(
+                    config.dm_poll_closes_path,
+                    peer.lower(),
+                    own_hash.lower(),
+                    float(sent_at),
+                    close_at,
+                    message_id=message_id,
+                    allow_due=True,
+                )
+            )
+        except DmPollClosesError as exc:
+            print(
+                f"warning: could not schedule the poll close: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        result["close_at"] = close_at
+    return registered
 
 
 def cmd_forward(args: argparse.Namespace) -> int:
