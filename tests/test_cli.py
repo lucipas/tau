@@ -10093,7 +10093,7 @@ def _seed_group_poll_conversation(tmp_path, *, close=False):
     return data_dir, group
 
 
-def _seed_dm_poll_conversation(tmp_path, *, close=False):
+def _seed_dm_poll_conversation(tmp_path, *, close=False, own_vote=False):
     """A DM with alice: one poll from her, one vote, maybe a close."""
     from tau.peers import PeerRegistry
 
@@ -10139,6 +10139,23 @@ def _seed_dm_poll_conversation(tmp_path, *, close=False):
             },
         }
     )
+    if own_vote:
+        inbox.append(
+            {
+                "from": "bob",
+                "destination": peer_hash,
+                "text": "voted: Sunday",
+                "sent_at": 1002.5,
+                "received_at": 1002.5,
+                "id": "w" * 32,
+                "kind": "chat",
+                "direction": "out",
+                "poll_vote": {
+                    "target": {"author": peer_hash, "sent_at": 1000.0},
+                    "option": 1,
+                },
+            }
+        )
     if close:
         inbox.append(
             {
@@ -10167,6 +10184,9 @@ def test_parser_dm_poll_vote_close_poll():
     assert args.func is cli.cmd_vote
     assert args.poll == "pppp"
     assert args.option == "2"
+    args = parser.parse_args(["unvote", "--to", "alice", "pppp"])
+    assert args.func is cli.cmd_unvote
+    assert args.poll == "pppp"
     args = parser.parse_args(["close-poll", "--to", "alice", "pppp"])
     assert args.func is cli.cmd_close_poll
 
@@ -10349,6 +10369,56 @@ def test_dm_close_poll_happy_path(tmp_path, capsys, monkeypatch):
     assert "closed the poll" in capsys.readouterr().out
 
 
+def test_dm_unvote_sends_poll_unvote(tmp_path, capsys, monkeypatch):
+    data_dir, peer_hash = _seed_dm_poll_conversation(tmp_path, own_vote=True)
+    monkeypatch.setattr(cli, "TauNode", _FakeSendNode)
+    _FakeSendNode.instances.clear()
+    _FakeSendNode.behaviour = {}
+    code = cli.main(
+        ["unvote", "--data-dir", str(data_dir), "--to", "alice", "pppp"]
+    )
+    assert code == 0
+    node = _FakeSendNode.instances[0]
+    assert len(node.send_kwargs) == 1
+    assert node.send_kwargs[0]["poll_unvote"] == {
+        "author": peer_hash,
+        "sent_at": 1000.0,
+    }
+    assert node.send_kwargs[0]["poll_vote"] is None
+    assert node.send_kwargs[0]["poll_close"] is None
+    assert "withdrew your vote on 'which day?'" in capsys.readouterr().out
+
+
+def test_dm_unvote_refuses_without_standing_vote(
+    tmp_path, capsys, monkeypatch
+):
+    data_dir, _ = _seed_dm_poll_conversation(tmp_path)
+    monkeypatch.setattr(cli, "TauNode", _FakeSendNode)
+    _FakeSendNode.instances.clear()
+    _FakeSendNode.behaviour = {}
+    code = cli.main(
+        ["unvote", "--data-dir", str(data_dir), "--to", "alice", "pppp"]
+    )
+    assert code == 2
+    assert "you have no vote on this poll to withdraw" in capsys.readouterr().err
+    assert _FakeSendNode.instances == []
+
+
+def test_dm_unvote_refuses_closed_poll(tmp_path, capsys, monkeypatch):
+    data_dir, _ = _seed_dm_poll_conversation(
+        tmp_path, close=True, own_vote=True
+    )
+    monkeypatch.setattr(cli, "TauNode", _FakeSendNode)
+    _FakeSendNode.instances.clear()
+    _FakeSendNode.behaviour = {}
+    code = cli.main(
+        ["unvote", "--data-dir", str(data_dir), "--to", "alice", "pppp"]
+    )
+    assert code == 2
+    assert "this poll is closed" in capsys.readouterr().err
+    assert _FakeSendNode.instances == []
+
+
 def test_dm_messages_renders_poll_tally_and_hides_votes(tmp_path, capsys):
     data_dir, _ = _seed_dm_poll_conversation(tmp_path)
     code = cli.main(["messages", "--data-dir", str(data_dir)])
@@ -10360,6 +10430,34 @@ def test_dm_messages_renders_poll_tally_and_hides_votes(tmp_path, capsys):
     assert "1 voter(s) total" in out
     # The vote itself is not a chat message.
     assert "voted: Saturday" not in out
+
+
+def test_dm_messages_hides_unvotes_and_updates_tally(tmp_path, capsys):
+    data_dir, peer_hash = _seed_dm_poll_conversation(tmp_path, own_vote=True)
+    config = TauConfig.resolve(data_dir=data_dir, name="bob")
+    inbox = Inbox(config.inbox_path)
+    inbox.append(
+        {
+            "from": "bob",
+            "destination": peer_hash,
+            "text": "withdrew vote",
+            "sent_at": 1003.0,
+            "received_at": 1003.0,
+            "id": "u" * 32,
+            "kind": "chat",
+            "direction": "out",
+            "poll_unvote": {"author": peer_hash, "sent_at": 1000.0},
+        }
+    )
+    code = cli.main(["messages", "--data-dir", str(data_dir)])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "which day?" in out
+    assert "1. Saturday — 1 vote(s)" in out
+    assert "2. Sunday — 0 vote(s)" in out
+    assert "1 voter(s) total" in out
+    # The unvote itself is not a chat message.
+    assert "withdrew vote" not in out
 
 
 def test_parser_group_poll_vote_close_poll():

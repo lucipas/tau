@@ -2829,6 +2829,8 @@ class TauNode:
                     record["poll_options"] = message["poll_options"]
                 if message.get("poll_vote") is not None:
                     record["poll_vote"] = message["poll_vote"]
+                if message.get("poll_unvote") is not None:
+                    record["poll_unvote"] = message["poll_unvote"]
                 if message.get("poll_close") is not None:
                     record["poll_close"] = message["poll_close"]
                 log.info(
@@ -9172,6 +9174,7 @@ class TauNode:
                 kind=getattr(fresh, "kind", None),
                 poll_options=fresh.poll_options,
                 poll_vote=fresh.poll_vote,
+                poll_unvote=fresh.poll_unvote,
                 poll_close=fresh.poll_close,
             )
         # A replacement can still land after the fresh read: abort the
@@ -11926,6 +11929,7 @@ class TauNode:
         poll_options: Optional[List[str]] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         send_after: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Send a text message to a peer and return the decoded response.
@@ -11950,10 +11954,11 @@ class TauNode:
         poll: the text is the question and the options ride alongside
         it (validated with the Tan poll rules — 2-8 distinct, short,
         normalised choices).  ``poll_vote`` casts a vote for one option
-        of the poll its target names, and ``poll_close`` closes that
-        poll; both ride the same way, through queueing and the queued
-        re-send.  At most one of the three may be set.  A poll, vote
-        or close is recorded with the wire send time under
+        of the poll its target names, ``poll_close`` closes that
+        poll, and ``poll_unvote`` withdraws a vote on it; all three
+        ride the same way, through queueing and the queued
+        re-send.  At most one of the four may be set.  A poll, vote,
+        unvote or close is recorded with the wire send time under
         ``leg_sent_at`` (the record's own ``sent_at`` is the local
         record time), so the tally can name the poll by the
         (author, sent_at) identity the wire carries.
@@ -12001,11 +12006,11 @@ class TauNode:
             raise NodeError("a beacon update must carry a location pin")
         if sum(
             field is not None
-            for field in (poll_options, poll_vote, poll_close)
+            for field in (poll_options, poll_vote, poll_close, poll_unvote)
         ) > 1:
             raise NodeError(
                 "a message can carry only one of poll_options, "
-                "poll_vote, poll_close"
+                "poll_vote, poll_close, poll_unvote"
             )
         cleaned_options: Optional[List[str]] = None
         if poll_options is not None:
@@ -12025,6 +12030,12 @@ class TauNode:
                 cleaned_close = clean_group_poll_target(poll_close)
             except ProtocolError as exc:
                 raise NodeError(f"invalid poll close: {exc}") from exc
+        cleaned_unvote: Optional[Dict[str, Any]] = None
+        if poll_unvote is not None:
+            try:
+                cleaned_unvote = clean_group_poll_target(poll_unvote)
+            except ProtocolError as exc:
+                raise NodeError(f"invalid poll unvote: {exc}") from exc
         # One send time for the wire and the records: the sent record
         # carries it under leg_sent_at (see the docstring), and a
         # queued copy re-sends with the same time, so the poll's
@@ -12040,6 +12051,8 @@ class TauNode:
             poll_record["poll_vote"] = cleaned_vote
         if cleaned_close is not None:
             poll_record["poll_close"] = cleaned_close
+        if cleaned_unvote is not None:
+            poll_record["poll_unvote"] = cleaned_unvote
         if poll_record:
             poll_record["leg_sent_at"] = wire_sent_at
         if cleaned_contact is not None and kind is None:
@@ -12110,6 +12123,7 @@ class TauNode:
             poll_options=cleaned_options,
             poll_vote=cleaned_vote,
             poll_close=cleaned_close,
+            poll_unvote=cleaned_unvote,
         )
         peer: Optional[Peer] = None
         try:
@@ -12149,6 +12163,7 @@ class TauNode:
                         poll_options=cleaned_options,
                         poll_vote=cleaned_vote,
                         poll_close=cleaned_close,
+                        poll_unvote=cleaned_unvote,
                     )
                 except MailboxError:
                     # Nothing was queued: forget the sent record made
@@ -12324,6 +12339,7 @@ class TauNode:
                 poll_options=cleaned_options,
                 poll_vote=cleaned_vote,
                 poll_close=cleaned_close,
+                poll_unvote=cleaned_unvote,
                 # A scheduled send to an undiscovered peer queues here:
                 # the not-before time must survive the fallback, or the
                 # message would go out as soon as the peer is heard from.

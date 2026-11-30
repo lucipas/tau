@@ -19952,12 +19952,13 @@ def test_group_poll_close_endpoint_closes_own_poll(bridge, node):
     }
 
 
-def _seed_dm_poll(node, bridge, *, author=PEER_HASH, close=False):
+def _seed_dm_poll(node, bridge, *, author=PEER_HASH, close=False, unvote=False):
     """A DM poll in the node inbox and the console history.
 
     Alice (``PEER_HASH``) asks "Tea or coffee?" at sent time 100;
     she votes for Coffee (option index 1).  An optional close from
-    the poll's author freezes the tally.
+    the poll's author freezes the tally; an optional unvote from
+    Alice withdraws her vote.
     """
     poll = {
         "from": "alice",
@@ -19983,6 +19984,19 @@ def _seed_dm_poll(node, bridge, *, author=PEER_HASH, close=False):
     }
     node.inbox.append(dict(vote))
     bridge.record_inbound(dict(vote), publish=False)
+    if unvote:
+        unvote_record = {
+            "from": "alice",
+            "destination": PEER_HASH,
+            "text": "withdrew vote",
+            "kind": "chat",
+            "sent_at": 115.0,
+            "received_at": 116.0,
+            "id": "wire-dm-unvote",
+            "poll_unvote": {"author": author, "sent_at": 100.0},
+        }
+        node.inbox.append(dict(unvote_record))
+        bridge.record_inbound(dict(unvote_record), publish=False)
     if close:
         close_record = {
             "from": "alice",
@@ -20026,6 +20040,25 @@ def test_messages_overlays_dm_poll_tally(bridge, node):
     assert vote["poll_vote"] == {
         "target": {"author": PEER_HASH, "sent_at": 100.0},
         "option": 1,
+    }
+
+
+def test_messages_overlays_dm_poll_unvote(bridge, node):
+    _seed_dm_poll(node, bridge, unvote=True)
+    entries = bridge.messages()
+    poll = next(
+        entry for entry in entries if entry.get("wire_id") == "wire-dm-poll"
+    )
+    # Alice's vote is withdrawn: the tally is empty again.
+    assert poll["poll"]["counts"] == [0, 0]
+    assert poll["poll"]["total"] == 0
+    assert poll["poll"]["voters"] == []
+    unvote = next(
+        entry for entry in entries if entry.get("wire_id") == "wire-dm-unvote"
+    )
+    assert unvote["poll_unvote"] == {
+        "author": PEER_HASH,
+        "sent_at": 100.0,
     }
 
 

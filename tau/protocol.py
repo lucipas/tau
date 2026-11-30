@@ -2086,6 +2086,7 @@ def encode_message(
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     """Encode a chat message for the ``/tau/message`` request.
 
@@ -2111,17 +2112,18 @@ def encode_message(
     poll: the text is the question and the options ride alongside it
     (validated structurally here; the 2-8 distinct, normalised rule
     is enforced where a poll is created).  ``poll_vote`` casts a vote
-    for one option of the poll its target names, and ``poll_close``
-    closes that poll — the text of either still reads as a plain
-    message on a client that predates polls.  Only one of the three
+    for one option of the poll its target names, ``poll_close``
+    closes that poll, and ``poll_unvote`` withdraws a vote on it —
+    the text of any still reads as a plain
+    message on a client that predates polls.  Only one of the four
     may be set.
     """
     if sum(
-        field is not None for field in (poll_options, poll_vote, poll_close)
+        field is not None for field in (poll_options, poll_vote, poll_close, poll_unvote)
     ) > 1:
         raise ProtocolError(
             "a message can carry only one of poll_options, "
-            "poll_vote, poll_close"
+            "poll_vote, poll_close, poll_unvote"
         )
     cleaned_options = None
     if poll_options is not None:
@@ -2134,6 +2136,9 @@ def encode_message(
     cleaned_close = None
     if poll_close is not None:
         cleaned_close = clean_group_poll_target(poll_close)
+    cleaned_unvote = None
+    if poll_unvote is not None:
+        cleaned_unvote = clean_group_poll_target(poll_unvote)
     payload = {
         "type": "message",
         "v": PROTOCOL_VERSION,
@@ -2156,6 +2161,8 @@ def encode_message(
         payload["poll_vote"] = cleaned_vote
     if cleaned_close is not None:
         payload["poll_close"] = cleaned_close
+    if cleaned_unvote is not None:
+        payload["poll_unvote"] = cleaned_unvote
     cleaned_location = clean_location(location)
     if location is not None and cleaned_location is None:
         raise ProtocolError("location must have a latitude -90..90 and a longitude -180..180")
@@ -2197,11 +2204,14 @@ def parse_message(raw: Any) -> Dict[str, Any]:
     )
     parsed_vote = _clean_group_poll_vote_or_none(payload.get("poll_vote"))
     parsed_close = _clean_group_poll_target_or_none(payload.get("poll_close"))
+    parsed_unvote = _clean_group_poll_target_or_none(
+        payload.get("poll_unvote")
+    )
     if sum(
         field is not None
-        for field in (parsed_options, parsed_vote, parsed_close)
+        for field in (parsed_options, parsed_vote, parsed_close, parsed_unvote)
     ) > 1:
-        parsed_options = parsed_vote = parsed_close = None
+        parsed_options = parsed_vote = parsed_close = parsed_unvote = None
     return {
         "text": text,
         "kind": kind_from_wire(payload),
@@ -2212,6 +2222,7 @@ def parse_message(raw: Any) -> Dict[str, Any]:
         "poll_options": parsed_options,
         "poll_vote": parsed_vote,
         "poll_close": parsed_close,
+        "poll_unvote": parsed_unvote,
         "location": clean_location(payload.get("location")),
         "contact": clean_contact(payload.get("contact")),
         "beacon": clean_beacon(payload.get("beacon")),

@@ -13331,6 +13331,8 @@ class WebBridge:
                     item["poll"] = record["poll"]
             if record.get("poll_vote") is not None:
                 item["poll_vote"] = dict(record["poll_vote"])
+            if record.get("poll_unvote") is not None:
+                item["poll_unvote"] = dict(record["poll_unvote"])
             if record.get("poll_close") is not None:
                 item["poll_close"] = dict(record["poll_close"])
             return item
@@ -13708,6 +13710,7 @@ class WebBridge:
             if (
                 record.get("poll_options") is None
                 and record.get("poll_vote") is None
+                and record.get("poll_unvote") is None
                 and record.get("poll_close") is None
             ):
                 continue
