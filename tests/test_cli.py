@@ -10650,6 +10650,74 @@ def test_dm_send_close_after_registers_close(tmp_path, capsys, monkeypatch):
     assert entry["author"] == cli._own_destination_hash(config)
 
 
+def test_dm_send_close_after_registers_still_queued_poll(
+    tmp_path, capsys, monkeypatch
+):
+    # A --wait that expires leaves the poll queued with delivered
+    # False: the close must still be scheduled — the poll went out,
+    # it just has not landed yet.
+    from tau.dm_poll_closes import load_dm_poll_closes
+
+    data_dir = _init_node(tmp_path, "node", "bob")
+    capsys.readouterr()
+    config = TauConfig.resolve(data_dir=data_dir, name="bob")
+    sent_at = 1700000000.0
+    peer_hash = "cd" * 16
+
+    def fake_send(args, config, text, targets, expires_at, reply_ids, **kwargs):
+        inbox = Inbox(config.inbox_path)
+        inbox.append(
+            {
+                "from": "bob",
+                "destination": peer_hash,
+                "text": text,
+                "sent_at": sent_at,
+                "received_at": sent_at,
+                "id": "f" * 32,
+                "kind": "chat",
+                "direction": "out",
+                "poll_options": ["Saturday", "Sunday"],
+                "leg_sent_at": sent_at,
+            }
+        )
+        return [
+            {
+                "target": "alice",
+                "ok": True,
+                "queued": True,
+                "delivered": False,
+                "waited": 5.0,
+                "id": "f" * 32,
+            }
+        ]
+
+    monkeypatch.setattr(cli, "_send_via_local_node", fake_send)
+    code = cli.main(
+        [
+            "send",
+            "--data-dir",
+            str(data_dir),
+            "--to",
+            "alice",
+            "--wait",
+            "5",
+            "--close-after",
+            "2h",
+            "which day?",
+            "--poll-options",
+            "Saturday",
+            "Sunday",
+        ]
+    )
+    # The wait expired without a delivery confirmation, so the
+    # command reports failure — but the close is still scheduled.
+    assert code == 1
+    assert "closes 2h after it goes out" in capsys.readouterr().out
+    closes = load_dm_poll_closes(data_dir / "dm-poll-closes.json")
+    assert len(closes) == 1
+    assert next(iter(closes.values()))["close_at"] == sent_at + 7200.0
+
+
 def test_dm_send_close_after_registers_nothing_when_send_fails(
     tmp_path, capsys, monkeypatch
 ):
@@ -10736,6 +10804,25 @@ def test_dm_send_close_after_refuses_delay_no_poll_and_long_horizon(
     )
     assert code == 2
     assert "at most 1w" in capsys.readouterr().err
+    code = cli.main(
+        [
+            "send",
+            "--data-dir",
+            str(data_dir),
+            "--to",
+            "alice",
+            "--expire",
+            "1h",
+            "--close-after",
+            "1h",
+            "which day?",
+            "--poll-options",
+            "Saturday",
+            "Sunday",
+        ]
+    )
+    assert code == 2
+    assert "--close-after must be shorter than --expire" in capsys.readouterr().err
 
 
 def _run_group_poll(tmp_path, monkeypatch, argv):

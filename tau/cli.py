@@ -17199,8 +17199,6 @@ def _register_dm_poll_close(
     config: TauConfig,
     results: List[Dict[str, Any]],
     close_after_seconds: float,
-    *,
-    expires_at: Optional[float] = None,
 ) -> List[float]:
     """Schedule the close for each just-posted DM poll leg.
 

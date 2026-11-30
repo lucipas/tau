@@ -616,6 +616,15 @@ def test_close_retries_without_a_give_up(tmp_path):
     }
     assert _key() in load_dm_poll_closes(path)
     assert len(node.send_calls) == 3
+    # Still no give-up a month past the deadline: the close keeps
+    # retrying at the capped delay, like the Tan and group closes.
+    assert close_due_dm_polls(path, node, now=2500.0 + 31 * 86400) == {
+        "closed": 0,
+        "dropped": 0,
+        "kept": 1,
+    }
+    assert _key() in load_dm_poll_closes(path)
+    assert len(node.send_calls) == 4
 
 
 def test_max_close_after_is_the_seven_day_horizon():
