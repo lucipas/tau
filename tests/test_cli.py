@@ -16269,6 +16269,63 @@ def test_beacon_start_broadcast_reports_failed_first_update(
     assert "first update failed" in capsys.readouterr().out
 
 
+def test_beacon_start_peer_reports_refused_first_update(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(cli, "TauNode", _FakeBeaconNode)
+    _FakeBeaconNode.instances.clear()
+
+    def refused_update(self, beacon, **kwargs):
+        return {"ok": False, "refused": True, "error": "refused"}
+
+    monkeypatch.setattr(_FakeBeaconNode, "send_beacon_update", refused_update)
+    code = cli.main(
+        [
+            "beacon", "start", BEACON_PEER,
+            "--location", "34.05,-83.88 Rock Springs Park",
+            "--data-dir", str(tmp_path / "node"),
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "first update failed" in out
+    assert "first update sent" not in out
+
+
+def test_beacon_start_group_reports_partially_sent_first_update(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(cli, "TauNode", _FakeBeaconNode)
+    _FakeBeaconNode.instances.clear()
+
+    def partial_update(self, beacon, **kwargs):
+        # One member got it, one refused: the group fan-out sets
+        # ok False, but the update partly landed — the wording must
+        # say so instead of reporting the whole update failed.
+        return {
+            "ok": False,
+            "group": "00" * 16,
+            "sent_at": 0.0,
+            "results": [
+                {"to": "aa" * 16, "delivered": True, "queued": False},
+                {"to": "bb" * 16, "ok": False, "error": "refused"},
+            ],
+        }
+
+    monkeypatch.setattr(_FakeBeaconNode, "send_beacon_update", partial_update)
+    code = cli.main(
+        [
+            "beacon", "start", "--group", "00" * 16,
+            "--location", "34.05,-83.88 Rock Springs Park",
+            "--data-dir", str(tmp_path / "node"),
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "first update partially sent" in out
+    assert "first update failed" not in out
+
+
 def test_beacon_start_broadcast_reports_queued_first_update(
     tmp_path, capsys, monkeypatch
 ):

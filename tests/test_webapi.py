@@ -19490,6 +19490,31 @@ def test_beacon_update_event_reaches_the_bus(bridge, node):
     assert event["message"]["location"] == BEACON_PIN
 
 
+def test_beacon_update_event_records_a_refused_update_as_failed(bridge, node):
+    # A refused update is terminally failed, not delivered: the peer
+    # said no, so the console history must not show it as sent.
+    beacon = node.start_beacon("alice", dict(BEACON_PIN), duration=900.0)
+    node.on_beacon_update(
+        beacon,
+        {
+            "ok": False,
+            "refused": True,
+            "error": "peer rejected the request: unavailable",
+        },
+    )
+    status, _, listed = _json(bridge, "/api/messages")
+    assert status == 200
+    entries = [
+        m
+        for m in listed["messages"]
+        if m.get("beacon") and m["beacon"]["id"] == beacon.id
+    ]
+    # The fake start sends nothing itself; the refused update is the
+    # only entry, and it is recorded as failed — never as delivered.
+    assert len(entries) == 1
+    assert entries[0]["status"] == "failed"
+
+
 def test_react_endpoint_fans_out_to_group_members(bridge, node):
     group_id = node.groups.list_groups()[0]["id"]
     bridge.record_inbound(

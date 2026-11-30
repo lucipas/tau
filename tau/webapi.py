@@ -7445,7 +7445,15 @@ class WebBridge:
             ):
                 sent_at = time.time()
         else:
-            status = "queued" if result.get("queued") else "delivered"
+            # A refused update is terminally failed, not delivered:
+            # the peer said no, so the console must not show it as
+            # sent.  (A group update already computes "failed" from
+            # its legs; the DM branch had no failure case until
+            # refusals stopped being queued.)
+            if result.get("ok") is False:
+                status = "failed"
+            else:
+                status = "queued" if result.get("queued") else "delivered"
             sent_at = time.time()
         wire_id = result.get("id") if isinstance(result.get("id"), str) else None
         with self._send_lock:
