@@ -1091,20 +1091,21 @@ def build_parser() -> argparse.ArgumentParser:
     remind = subparsers.add_parser(
         "remind",
         parents=[common],
-        help="snooze a stored DM, group or channel message and be re-pinged later",
+        help="snooze a stored DM, group or channel message, or a Tan post, and be re-pinged later",
     )
     remind_sub = remind.add_subparsers(dest="remind_command", metavar="REMIND_COMMAND")
 
     remind_add = remind_sub.add_parser(
         "add",
         parents=[common],
-        help="remind yourself about a stored DM, group or channel message later",
+        help="remind yourself about a stored DM, group or channel message, or a Tan post, later",
     )
     remind_add.add_argument(
         "message",
         metavar="MSG",
         help="message id or unique prefix (as shown by `tau messages`); "
-        "a channel message hash or prefix with --channel",
+        "a channel message hash or prefix with --channel, "
+        "a Tan post hash or prefix with --tan",
     )
     remind_add.add_argument(
         "--channel",
@@ -1112,6 +1113,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="channel name: remind on a stored message in this channel "
         "instead of a DM or group message",
+    )
+    remind_add.add_argument(
+        "--tan",
+        action="store_true",
+        help="remind on a stored Tan post instead of a DM, group or "
+        "channel message (MSG is the post hash or unique prefix)",
     )
     remind_add_time = remind_add.add_mutually_exclusive_group(required=True)
     remind_add_time.add_argument(
@@ -24557,13 +24564,15 @@ def _reminder_sender_blocked(
     reminder: Dict[str, Any],
     blocked: Any,
     channels: Any = None,
+    tan: Any = None,
 ) -> bool:
     """Whether the reminded message's sender is blocked now (fail closed).
 
     A DM reminder's target is the sender.  A group reminder names the
     group, so the sender is read from the stored message; a channel
     reminder names the channel, so the sender is the stored channel
-    message's author.  When that message is gone its sender is
+    message's author; a Tan reminder names the post, so the sender is
+    the stored post's author.  When that message is gone its sender is
     unknown, and the reminder is hidden.
     """
     if reminder["kind"] == "group":
@@ -24580,6 +24589,17 @@ def _reminder_sender_blocked(
         if entry is None or entry.get("channel") != reminder["target"]:
             return True
         return entry.get("author") in blocked
+    if reminder["kind"] == "tan":
+        if tan is None:
+            return True
+        conn = tan.connect()
+        try:
+            post = resolve_post(conn, str(reminder["message_id"]))
+        except TanError:
+            return True
+        finally:
+            conn.close()
+        return post.get("author") in blocked
     return reminder["target"] in blocked
 
 
@@ -24592,6 +24612,8 @@ def _describe_reminder(
         name = str(group["name"]) if group is not None else short_hash(reminder["target"])
     elif reminder["kind"] == "channel":
         name = f"#{reminder['target']}"
+    elif reminder["kind"] == "tan":
+        name = f"Tan post {short_hash(reminder['target'])}"
     else:
         peer = PeerRegistry(config.peers_path).get(str(reminder["target"]))
         name = peer.display_name if peer is not None else short_hash(reminder["target"])
@@ -24653,8 +24675,38 @@ def _resolve_channel_reminder(
     }
 
 
+def _resolve_tan_reminder(config: TauConfig, post_ref: str) -> Dict[str, Any]:
+    """Resolve a Tan post into the inbox-record shape ``cmd_remind_add`` uses.
+
+    The post is resolved by hash or unique prefix, then read as the
+    timeline shows it — a deleted or expired post is gone, so it
+    cannot be snoozed.  The record carries the post's ``author`` as
+    ``destination`` and the author's announced name as ``from``, so
+    the shared refusal, block-list and sender-label code below
+    applies unchanged; ``direction`` is ``out`` for the node's own
+    posts, which the shared sent check refuses (remind on a received
+    post, like every other kind).
+    """
+    app = TanApp(config, _tan_identity(config), name=config.name)
+    conn = app.connect()
+    try:
+        stored = resolve_post(conn, post_ref)
+    except TanError as exc:
+        raise NodeError(str(exc)) from exc
+    finally:
+        conn.close()
+    return {
+        "text": stored.get("text"),
+        "kind": "tan",
+        "destination": stored.get("author"),
+        "direction": "out" if stored.get("author") == app.author else "in",
+        "from": stored.get("name"),
+        "id": stored.get("hash"),
+    }
+
+
 def cmd_remind_add(args: argparse.Namespace) -> int:
-    """Snooze a stored DM, group or channel message: be re-pinged about it later.
+    """Snooze a stored DM, group or channel message, or a Tan post: be re-pinged about it later.
 
     Local-only: the reminder is a snapshot of the message's text and
     sender, stored in the data dir and fired by the serving node's
@@ -24666,8 +24718,13 @@ def cmd_remind_add(args: argparse.Namespace) -> int:
     config = _make_config(args)
     registry = PeerRegistry(config.peers_path)
     channel_name = getattr(args, "channel", None)
+    tan_flag = bool(getattr(args, "tan", False))
+    if channel_name is not None and tan_flag:
+        raise NodeError("give --channel or --tan, not both")
     if channel_name is not None:
         record = _resolve_channel_reminder(config, channel_name, args.message)
+    elif tan_flag:
+        record = _resolve_tan_reminder(config, args.message)
     else:
         inbox = Inbox(config.inbox_path)
         try:
@@ -24697,6 +24754,8 @@ def cmd_remind_add(args: argparse.Namespace) -> int:
         kind, target = "group", str(record.get("group") or "")
     elif record.get("kind") == "channel":
         kind, target = "channel", str(record.get("channel") or "")
+    elif record.get("kind") == "tan":
+        kind, target = "tan", str(record.get("id") or "")
     else:
         kind, target = "peer", str(record.get("destination") or "")
     if record.get("direction") == "out":
@@ -24772,11 +24831,20 @@ def cmd_remind_list(args: argparse.Namespace) -> int:
             channels = ChannelApp(config, _tan_identity(config), name=config.name)
         except (NodeError, IdentityError):
             channels = None
+    tan = None
+    if any(reminder["kind"] == "tan" for reminder in pending):
+        # Only Tan reminders need the Tan store (to vet the sender);
+        # without an identity there is no store, so those reminders
+        # stay hidden — fail closed — while the rest list.
+        try:
+            tan = TanApp(config, _tan_identity(config), name=config.name)
+        except (NodeError, IdentityError):
+            tan = None
     reminders = [
         _describe_reminder(reminder, config)
         for reminder in pending
         if blocked is not None
-        and not _reminder_sender_blocked(inbox, reminder, blocked, channels)
+        and not _reminder_sender_blocked(inbox, reminder, blocked, channels, tan=tan)
     ]
     if _json_mode(args):
         _emit({"reminders": reminders, "count": len(reminders)}, True)
