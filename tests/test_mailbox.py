@@ -15,6 +15,7 @@ from tau.mailbox import (
     GROUP_POLL_IDENTITY_RETENTION,
     MAX_GROUP_PENDING_EDITS_PER_SENDER,
     MAX_GROUP_POLL_IDENTITIES_PER_AUTHOR,
+    RETIRED_GROUP_POLL_UNVOTE_RETENTION,
     RETRACTED_CLOCK_SKEW_TOLERANCE,
     RETRACTED_RETENTION,
     SENT_RETRACTED_RETENTION,
@@ -1070,6 +1071,25 @@ def test_edit_scheduled_outbox_refuses_poll_leg(tmp_path):
     assert box.get_outbox(entry.id).text == "lunch?"
 
 
+def test_edit_scheduled_outbox_refuses_unvote_leg(tmp_path):
+    box = Mailbox(tmp_path / "mailbox.json")
+    entry = box.enqueue(
+        to=BOB,
+        text="withdrew vote",
+        message_id="cc" + "99" * 15,
+        now=1000.0,
+        send_after=5000.0,
+        poll_unvote={"author": "aa" * 16, "sent_at": 100.0},
+    )
+    with pytest.raises(MailboxError, match="not plain text"):
+        box.edit_scheduled_outbox(entry.id, text="voted: yes", now=2000.0)
+    assert box.get_outbox(entry.id).text == "withdrew vote"
+    assert box.get_outbox(entry.id).poll_unvote == {
+        "author": "aa" * 16,
+        "sent_at": 100.0,
+    }
+
+
 def test_edit_scheduled_outbox_updates_every_group_leg(tmp_path):
     # A scheduled group message fans out to one leg per member, all
     # sharing the group id and the logical send time: editing one leg
@@ -2057,6 +2077,96 @@ def test_group_poll_identities_persist_and_expire(tmp_path):
 
     reloaded.prune(now=recorded_at + GROUP_POLL_IDENTITY_RETENTION)
     assert reloaded.has_group_poll_identity(author, group, 100.0) is False
+
+
+def test_retired_group_poll_unvotes_persist_and_expire(tmp_path):
+    path = tmp_path / "mailbox.json"
+    box = Mailbox(path)
+    sender = "aa" * 32
+    group = "cc" * 16
+    target = {"author": "bb" * 32, "sent_at": 100.0}
+    assert box.has_retired_group_poll_unvote(sender, group, target) is False
+
+    recorded_at = time.time()
+    assert (
+        box.record_retired_group_poll_unvote(
+            sender, group, target, 2500.0, now=recorded_at
+        )
+        is True
+    )
+    assert box.has_retired_group_poll_unvote(sender, group, target) is True
+    # Keyed by (sender, group, poll target, withdrawal time): any
+    # other withdrawal is unaffected, and a malformed target never
+    # matches.
+    other_target = {"author": "bb" * 32, "sent_at": 101.0}
+    assert (
+        box.has_retired_group_poll_unvote(sender, group, other_target)
+        is False
+    )
+    assert (
+        box.has_retired_group_poll_unvote("cc" * 32, group, target) is False
+    )
+    assert (
+        box.has_retired_group_poll_unvote(sender, "dd" * 16, target) is False
+    )
+    assert box.has_retired_group_poll_unvote(sender, group, {}) is False
+    assert box.has_retired_group_poll_unvote(sender, group, "soon") is False
+    assert (
+        box.record_retired_group_poll_unvote(sender, group, {}, 2500.0)
+        is False
+    )
+    assert (
+        box.record_retired_group_poll_unvote(
+            sender, group, target, "soon"
+        )
+        is False
+    )
+    # The marker covers a repeat while no later vote exists for the
+    # poll — but a vote sent after the stored withdrawal rescues a
+    # later one, so the same marker does not cover it.
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender, group, target, latest_vote_sent_at=1050.0
+        )
+        is True
+    )
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender, group, target, latest_vote_sent_at=2600.0
+        )
+        is False
+    )
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender, group, target, latest_vote_sent_at="soon"
+        )
+        is False
+    )
+
+    # The marker survives a reload, and lifts once its retention ends.
+    reloaded = Mailbox(path)
+    assert reloaded.has_retired_group_poll_unvote(sender, group, target) is True
+    assert (
+        reloaded.has_retired_group_poll_unvote(
+            sender,
+            group,
+            target,
+            now=recorded_at + RETIRED_GROUP_POLL_UNVOTE_RETENTION - 1,
+        )
+        is True
+    )
+    assert (
+        reloaded.has_retired_group_poll_unvote(
+            sender,
+            group,
+            target,
+            now=recorded_at + RETIRED_GROUP_POLL_UNVOTE_RETENTION,
+        )
+        is False
+    )
+
+    reloaded.prune(now=recorded_at + RETIRED_GROUP_POLL_UNVOTE_RETENTION)
+    assert reloaded.has_retired_group_poll_unvote(sender, group, target) is False
 
 
 def test_group_poll_identities_bound_each_author(tmp_path):

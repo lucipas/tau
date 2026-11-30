@@ -18620,7 +18620,7 @@ def _resolve_group_pin_target(
 
 
 def _resolve_group_poll(
-    inbox: Inbox, ref: str, group_id: str
+    inbox: Inbox, ref: str, group_id: Union[str, List[str]]
 ) -> Dict[str, Any]:
     """Resolve ``tau group vote`` / ``unvote`` / ``close-poll`` to one stored group poll.
 
@@ -18629,6 +18629,8 @@ def _resolve_group_poll(
     shown by ``tau messages --group``) must match exactly one stored
     poll record in this group.  A vote, unvote or close record never
     resolves — only the poll itself can be voted on, unvoted, or closed.
+    ``group_id`` may be a rename lineage (current id plus verified
+    predecessors), so a poll posted before a rename still resolves.
     """
     ref = ref.strip()
     if not ref:
@@ -23661,9 +23663,13 @@ def _report_group_poll_send(
 
 
 def _group_poll_history(
-    inbox: Inbox, group_id: str
+    inbox: Inbox, group_id: Union[str, List[str]]
 ) -> List[Dict[str, Any]]:
-    """This group's stored messages, for tallying one of its polls."""
+    """This group's stored messages, for tallying one of its polls.
+
+    ``group_id`` may be a rename lineage, so votes cast before a
+    rename still count toward the tally.
+    """
     return inbox.list_messages(limit=None, group=group_id, direction=None)
 
 
@@ -24123,19 +24129,29 @@ def cmd_group_vote(args: argparse.Namespace) -> int:
 
 def cmd_group_unvote(args: argparse.Namespace) -> int:
     config = _make_config(args)
-    group = GroupStore(config.groups_path).find(args.group)
+    store = GroupStore(config.groups_path)
+    group = store.find(args.group)
     if group is None:
         print(f"error: unknown group: {args.group!r}", file=sys.stderr)
         return 2
     inbox = Inbox(config.inbox_path)
+    # A poll posted before a rename lives under a predecessor id:
+    # resolve it and tally it across the group's verified lineage,
+    # or a past vote can never be withdrawn.
+    group_ids = store.lineage(group["id"])
     try:
-        poll = _resolve_group_poll(inbox, args.poll, group["id"])
+        poll = _resolve_group_poll(inbox, args.poll, group_ids)
     except NodeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    history = _group_poll_history(inbox, group["id"])
+    history = _group_poll_history(inbox, group_ids)
     own_hash = _own_destination_hash(config)
-    tally = group_poll_tally(history, poll, own_hash=own_hash)
+    # The tally spans the lineage too: a vote or withdrawal recorded
+    # under the successor id still counts toward a poll posted under
+    # a predecessor id, or a post-rename unvote never clears my_vote.
+    tally = group_poll_tally(
+        history, poll, own_hash=own_hash, conversation_ids=group_ids
+    )
     if tally["closed"]:
         print("error: this poll is closed", file=sys.stderr)
         return 2

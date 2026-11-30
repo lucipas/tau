@@ -7548,13 +7548,15 @@ def test_direct_message_without_expiry_has_none(tmp_path):
 # -- scheduled group poll closes for retired groups -------------------------
 
 
-def _retired_poll_setup(tmp_path):
+def _retired_poll_setup(tmp_path, *, vote=False):
     """A holder node holding a poll whose group is then retired.
 
     Returns ``(node, author, author_hash, third, group_id, members)``:
     the author posts a poll under the original roster, then rotates the
     roster (dropping the third member), which the holder processes —
-    retiring the poll's group id on the holder.
+    retiring the poll's group id on the holder.  With ``vote`` the
+    author also votes on the poll before the rotation, so a later
+    withdrawal has a standing vote to remove.
     """
     holder_hash = "ab" * 16
     author = RNS.Identity()
@@ -7583,6 +7585,28 @@ def _retired_poll_setup(tmp_path):
         remote_identity=author,
     )
     assert poll["ok"] is True
+    if vote:
+        cast = call_handler(
+            node._handle_group_message,
+            encode_group_message(
+                "voted: Saturday",
+                message_id="retired-vote-1",
+                group_id=group_id,
+                group_name="weekend",
+                creator=author_hash,
+                members=members,
+                # Before the successor's send time: a newer pin of the
+                # old id would read as a creator restore and keep the
+                # predecessor live instead of retiring it.
+                sent_at=1050.0,
+                poll_vote={
+                    "target": {"author": author_hash, "sent_at": 1000.0},
+                    "option": 0,
+                },
+            ),
+            remote_identity=author,
+        )
+        assert cast["ok"] is True
     new_members = [author_hash, holder_hash]
     successor_id = derive_group_id(author_hash, "weekend", new_members)
     successor = call_handler(
@@ -7909,6 +7933,706 @@ def test_retired_group_poll_close_pending_edit_keeps_canonical_text_when_relayed
     )
     assert close_record["text"] == "closed the poll"
     assert close_record["edited_at"] == 3000.0
+
+
+# -- queued group poll unvotes for retired groups --------------------------
+
+
+def test_retired_group_poll_unvote_lands_after_a_successor(tmp_path):
+    """A queued unvote for a poll in a retired group still lands.
+
+    The author's sweep sends the withdrawal under the retired id and
+    the original roster; the recipient validates the sender and the
+    roster against the retained retired record, stores the unvote,
+    and the author's standing vote is withdrawn — without restoring
+    the retired group.
+    """
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 1
+    )
+    unvote = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2500.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert unvote["ok"] is True
+    # The retired group stays retired: the unvote did not restore it.
+    assert node.groups.get(group_id) is None
+    assert node.groups.get_retired(group_id) is not None
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    unvote_record = next(
+        record for record in history if record.get("poll_unvote") is not None
+    )
+    assert unvote_record["text"] == "withdrew vote"
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 0
+    )
+
+
+def test_retired_group_poll_unvote_strips_a_smuggled_post(tmp_path):
+    """An unvote under a retired id lands as an unvote only: a
+    removed member cannot smuggle a post past the refusal by
+    attaching a valid unvote target to arbitrary text, a pin, a card,
+    a quote, or an edit — the stored record carries the unvote and
+    the canonical unvote text, nothing else, and the vote is still
+    withdrawn."""
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    unvote = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "still here — and the poll is mine",
+            message_id="retired-unvote-smuggled-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2500.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+            location={"lat": 1.5, "lon": 2.5},
+            beacon={"id": "b", "expires_at": 2000000000.0, "seq": 1},
+            contact={"name": "mallory", "destination_hash": "cd" * 16},
+            in_reply_to={"id": "retired-poll-1"},
+            edited_at=1500.0,
+        ),
+        remote_identity=author,
+    )
+    assert unvote["ok"] is True
+    # The retired group stays retired: the unvote did not restore it.
+    assert node.groups.get(group_id) is None
+    assert node.groups.get_retired(group_id) is not None
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    unvote_record = next(
+        record for record in history if record.get("poll_unvote") is not None
+    )
+    assert unvote_record["text"] == "withdrew vote"
+    assert "location" not in unvote_record
+    assert "contact" not in unvote_record
+    assert "beacon" not in unvote_record
+    assert "in_reply_to" not in unvote_record
+    assert "edited_at" not in unvote_record
+    assert "poll_vote" not in unvote_record
+    assert "poll_options" not in unvote_record
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 0
+    )
+
+
+def test_retired_group_poll_unvote_strips_a_smuggled_post_when_relayed(
+    tmp_path,
+):
+    """Same strip on the relayed path: an unvote that reaches the
+    holder inside a sealed envelope is stored as an unvote only —
+    the smuggled text, pin, card and quote never land, and the vote
+    is still withdrawn."""
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    node.identity = RNS.Identity()
+    blob = seal_message(
+        author,
+        sender_name="alice",
+        recipient_public_key=node.identity.get_public_key(),
+        message_id="retired-unvote-relayed-1",
+        text="still here — and the poll is mine",
+        sent_at=2500.0,
+        group={
+            "id": group_id,
+            "name": "weekend",
+            "creator": author_hash,
+            "members": members,
+        },
+        poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        location={"lat": 1.5, "lon": 2.5},
+        contact={"name": "mallory", "destination_hash": "cd" * 16},
+        in_reply_to={"id": "retired-poll-1"},
+        edited_at=1500.0,
+    )
+    assert node._deliver_collected(open_message(node.identity, blob)) is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    unvote_record = next(
+        record for record in history if record.get("poll_unvote") is not None
+    )
+    assert unvote_record["text"] == "withdrew vote"
+    assert "location" not in unvote_record
+    assert "contact" not in unvote_record
+    assert "in_reply_to" not in unvote_record
+    assert "edited_at" not in unvote_record
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 0
+    )
+
+
+def test_retired_group_poll_unvote_defers_when_its_poll_has_not_arrived(
+    tmp_path,
+):
+    """An unvote naming a poll this node has never seen is deferred,
+    not stored: the poll may still be in flight, so the sender gets a
+    transient refusal and retries once it arrives — and a fabricated
+    unvote never consumes a slot in the capped history."""
+    holder_hash = "ab" * 16
+    author = RNS.Identity()
+    author_hash = destination_hash(author).hex()
+    third = RNS.Identity()
+    third_hash = destination_hash(third).hex()
+    received = []
+    node = make_node(tmp_path, on_message=received.append)
+    node.destination = SimpleNamespace(
+        hexhash=holder_hash, hash=bytes.fromhex(holder_hash)
+    )
+    members = [author_hash, holder_hash, third_hash]
+    group_id = derive_group_id(author_hash, "weekend", members)
+    # An ordinary post pins the group; the successor then retires it —
+    # but the poll itself never arrives.
+    post = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "hello",
+            message_id="retired-unvote-deferred-post-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=900.0,
+        ),
+        remote_identity=author,
+    )
+    assert post["ok"] is True
+    new_members = [author_hash, holder_hash]
+    successor_id = derive_group_id(author_hash, "weekend", new_members)
+    successor = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "weekend continues",
+            message_id="retired-unvote-deferred-successor-1",
+            group_id=successor_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=new_members,
+            sent_at=1100.0,
+            renamed_from=[group_id],
+        ),
+        remote_identity=author,
+    )
+    assert successor["ok"] is True
+    assert node.groups.get_retired(group_id) is not None
+    unvote = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-deferred-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2500.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert unvote["ok"] is False
+    assert unvote["error"]["code"] == "storage_failed"
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not [
+        record for record in history if record.get("poll_unvote") is not None
+    ]
+
+
+def test_retired_group_poll_unvote_repeat_is_acknowledged_without_storing(
+    tmp_path,
+):
+    """A repeat copy of the same withdrawal — a fresh wire id for a
+    withdrawal this node already stored — is acknowledged without
+    appending another record, so it cannot evict unrelated inbox
+    history.  Another member's withdrawal for the same poll is a
+    different withdrawal and still lands."""
+    node, author, author_hash, third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    first = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2500.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert first["ok"] is True
+    assert first["duplicate"] is False
+    again = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-2",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2600.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert again["ok"] is True
+    assert again["duplicate"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 1
+    # A different member withdrawing from the same poll is not a
+    # repeat: the marker is keyed by sender as well as target.
+    other = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-3",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2700.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=third,
+    )
+    assert other["ok"] is True
+    assert other["duplicate"] is False
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 2
+
+
+def test_retired_group_poll_unvote_repeat_is_acknowledged_after_eviction(
+    tmp_path,
+):
+    """The repeat acknowledgement survives inbox eviction: once the
+    stored withdrawal itself is gone, the durable marker still
+    answers the copy instead of storing it again."""
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    first = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2500.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert first["ok"] is True
+    # Retention evicts the stored withdrawal; the marker lives on.
+    node.inbox.delete("retired-unvote-1")
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not [
+        record for record in history if record.get("poll_unvote") is not None
+    ]
+    again = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id="retired-unvote-2",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=2600.0,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+    assert again["ok"] is True
+    assert again["duplicate"] is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not [
+        record for record in history if record.get("poll_unvote") is not None
+    ]
+
+
+def test_retired_group_poll_unvote_repeat_is_acknowledged_when_relayed(
+    tmp_path,
+):
+    """Same acknowledgement on the relayed path: a repeat copy inside
+    a sealed envelope is acked without storing a second record."""
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    node.identity = RNS.Identity()
+
+    def _sealed_unvote(message_id):
+        return seal_message(
+            author,
+            sender_name="alice",
+            recipient_public_key=node.identity.get_public_key(),
+            message_id=message_id,
+            text="withdrew vote",
+            sent_at=2500.0,
+            group={
+                "id": group_id,
+                "name": "weekend",
+                "creator": author_hash,
+                "members": members,
+            },
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        )
+
+    assert node._deliver_collected(
+        open_message(node.identity, _sealed_unvote("retired-unvote-relayed-1"))
+    ) is True
+    assert node._deliver_collected(
+        open_message(node.identity, _sealed_unvote("retired-unvote-relayed-2"))
+    ) is True
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 1
+
+
+def _retired_poll_unvote_live(
+    node, author, author_hash, group_id, members, *, message_id, sent_at=2500.0
+):
+    """Send the retired-group poll unvote on the live path."""
+    return call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "withdrew vote",
+            message_id=message_id,
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=sent_at,
+            poll_unvote={"author": author_hash, "sent_at": 1000.0},
+        ),
+        remote_identity=author,
+    )
+
+
+def test_retired_group_poll_unvote_first_store_failure_is_retryable(
+    tmp_path, monkeypatch
+):
+    """A withdrawal whose first store fails is retryable: the marker
+    is recorded only after the append succeeds, so the failed copy
+    leaves no marker behind and the retry — the same leg — lands
+    instead of being acknowledged as a duplicate of a copy that
+    never stored."""
+    from tau.group_polls import group_poll_tally
+
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    target = {"author": author_hash, "sent_at": 1000.0}
+    real_append = node.inbox.append_group_message
+    calls = {"n": 0}
+
+    def flaky_append(record, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk full (test)")
+        return real_append(record, **kwargs)
+
+    monkeypatch.setattr(node.inbox, "append_group_message", flaky_append)
+    first = _retired_poll_unvote_live(
+        node, author, author_hash, group_id, members,
+        message_id="retired-unvote-1",
+    )
+    assert first["ok"] is False
+    assert first["error"]["code"] == "storage_failed"
+    assert not node.mailbox.has_retired_group_poll_unvote(
+        author_hash, group_id, target
+    )
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert not [
+        record for record in history if record.get("poll_unvote") is not None
+    ]
+    retry = _retired_poll_unvote_live(
+        node, author, author_hash, group_id, members,
+        message_id="retired-unvote-1",
+    )
+    assert retry["ok"] is True
+    assert retry["duplicate"] is False
+    assert calls["n"] == 2
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 1
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 0
+    )
+
+
+def test_retired_group_poll_unvote_second_withdrawal_after_revote_lands(
+    tmp_path,
+):
+    """A withdrawal after an intervening vote is a new withdrawal,
+    not a repeat: the author votes, withdraws, and votes again — the
+    second vote is stored while the group is still live — so the
+    second withdrawal, queued before the rename, still lands and
+    clears the standing vote instead of being answered as a
+    duplicate of the first."""
+    from tau.group_polls import group_poll_tally
+
+    holder_hash = "ab" * 16
+    author = RNS.Identity()
+    author_hash = destination_hash(author).hex()
+    third = RNS.Identity()
+    third_hash = destination_hash(third).hex()
+    received = []
+    node = make_node(tmp_path, on_message=received.append)
+    node.destination = SimpleNamespace(
+        hexhash=holder_hash, hash=bytes.fromhex(holder_hash)
+    )
+    members = [author_hash, holder_hash, third_hash]
+    group_id = derive_group_id(author_hash, "weekend", members)
+    poll = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "which day?",
+            message_id="retired-poll-1",
+            group_id=group_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=members,
+            sent_at=1000.0,
+            poll_options=["Saturday", "Sunday"],
+        ),
+        remote_identity=author,
+    )
+    assert poll["ok"] is True
+    for message_id, sent_at, option in (
+        ("retired-vote-1", 1050.0, 0),
+        ("retired-vote-2", 2600.0, 1),
+    ):
+        cast = call_handler(
+            node._handle_group_message,
+            encode_group_message(
+                "voted",
+                message_id=message_id,
+                group_id=group_id,
+                group_name="weekend",
+                creator=author_hash,
+                members=members,
+                sent_at=sent_at,
+                poll_vote={
+                    "target": {"author": author_hash, "sent_at": 1000.0},
+                    "option": option,
+                },
+            ),
+            remote_identity=author,
+        )
+        assert cast["ok"] is True
+    # The successor retires the group only after both votes: a vote
+    # sent after the successor's send time would read as a creator
+    # restore and keep the predecessor live.
+    new_members = [author_hash, holder_hash]
+    successor_id = derive_group_id(author_hash, "weekend", new_members)
+    successor = call_handler(
+        node._handle_group_message,
+        encode_group_message(
+            "weekend continues",
+            message_id="retired-successor-1",
+            group_id=successor_id,
+            group_name="weekend",
+            creator=author_hash,
+            members=new_members,
+            sent_at=3000.0,
+            renamed_from=[group_id],
+        ),
+        remote_identity=author,
+    )
+    assert successor["ok"] is True
+    assert node.groups.get(group_id) is None
+    assert node.groups.get_retired(group_id) is not None
+    first = _retired_poll_unvote_live(
+        node, author, author_hash, group_id, members,
+        message_id="retired-unvote-1", sent_at=2500.0,
+    )
+    assert first["ok"] is True
+    assert first["duplicate"] is False
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    # The first withdrawal predates the second vote, so that vote
+    # still stands.
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 1
+    )
+    second = _retired_poll_unvote_live(
+        node, author, author_hash, group_id, members,
+        message_id="retired-unvote-2", sent_at=2700.0,
+    )
+    assert second["ok"] is True
+    assert second["duplicate"] is False
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    assert len(
+        [r for r in history if r.get("poll_unvote") is not None]
+    ) == 2
+    poll_record = next(
+        record for record in history if record.get("poll_options") is not None
+    )
+    assert (
+        group_poll_tally(history, poll_record, own_hash="ab" * 16)["total"]
+        == 0
+    )
+
+
+def test_retired_group_poll_unvote_competitor_copy_is_a_duplicate(
+    tmp_path, monkeypatch
+):
+    """A direct group delivery rechecks the withdrawal inside the
+    transaction: two copies can both pass the pre-check, but the one
+    whose transaction runs second must see the competitor's marker
+    and skip the append instead of storing a second copy."""
+    from tau.inbox import Inbox
+    from tau.mailbox import Mailbox
+
+    node, author, author_hash, _third, group_id, members = (
+        _retired_poll_setup(tmp_path, vote=True)
+    )
+    target = {"author": author_hash, "sent_at": 1000.0}
+    real_has = node.mailbox.has_retired_group_poll_unvote
+    calls = {"n": 0}
+
+    def flaky_has(
+        sender, group, target, *, latest_vote_sent_at=None, now=None
+    ):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # The pre-check: no marker yet.  A competing delivery
+            # lands now — it stores its copy and records the marker
+            # via its own handles, then this handler's transaction
+            # reloads and must see the mark.
+            other_inbox = Inbox(node.config.inbox_path)
+            other_inbox.append(
+                {
+                    "from": "alice",
+                    "destination": author_hash,
+                    "text": "withdrew vote",
+                    "sent_at": 2500.0,
+                    "received_at": 2501.0,
+                    "id": "race-unvote-1",
+                    "kind": "group",
+                    "group": group_id,
+                    "group_name": "weekend",
+                    "poll_unvote": dict(target),
+                }
+            )
+            Mailbox(
+                node.config.mailbox_path
+            ).record_retired_group_poll_unvote(
+                author_hash, group_id, target, 2500.0
+            )
+            return False
+        return real_has(
+            sender,
+            group,
+            target,
+            latest_vote_sent_at=latest_vote_sent_at,
+            now=now,
+        )
+
+    monkeypatch.setattr(
+        node.mailbox, "has_retired_group_poll_unvote", flaky_has
+    )
+    response = _retired_poll_unvote_live(
+        node, author, author_hash, group_id, members,
+        message_id="race-unvote-2", sent_at=2500.0,
+    )
+    assert response["ok"] is True
+    assert response["duplicate"] is True
+    assert calls["n"] == 2
+    # Exactly one copy is stored: the competitor's, not a second one.
+    fresh = Inbox(node.config.inbox_path)
+    unvotes = [
+        m
+        for m in fresh.list_messages(
+            limit=None, group=group_id, direction=None
+        )
+        if m.get("poll_unvote") is not None
+    ]
+    assert [m["id"] for m in unvotes] == ["race-unvote-1"]
 
 
 def test_canonical_edit_text_fails_closed_when_retired_lookup_fails(tmp_path):

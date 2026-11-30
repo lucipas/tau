@@ -2387,19 +2387,28 @@ class Inbox:
         return None
 
     def find_prefix(
-        self, prefix: str, *, peer: Optional[str] = None, group: Optional[str] = None
+        self,
+        prefix: str,
+        *,
+        peer: Optional[str] = None,
+        group: Optional[Union[str, List[str]]] = None,
     ) -> List[Dict[str, Any]]:
         """Records whose wire id starts with *prefix*, newest first.
 
         Used to resolve ``tau send --reply-to``: the prefix must match
         exactly one message in the conversation.  ``group`` scopes the
-        match to one group's messages instead of one peer's.
+        match to one group's messages instead of one peer's — or to
+        several (a group plus its rename predecessors, so a poll
+        posted before a rename still resolves).
         """
         if not isinstance(prefix, str) or not prefix:
             return []
         value = prefix.strip().lower()
         with self._lock:
             entries = list(self._messages)
+        group_ids = None
+        if group is not None:
+            group_ids = {group} if isinstance(group, str) else set(group)
         matches = []
         for item in reversed(entries):
             message_id = item.get("id")
@@ -2414,7 +2423,7 @@ class Inbox:
                 continue
             if peer is not None and item.get("destination") != peer:
                 continue
-            if group is not None and item.get("group") != group:
+            if group_ids is not None and item.get("group") not in group_ids:
                 continue
             matches.append(dict(item))
         return matches
