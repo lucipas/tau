@@ -21359,6 +21359,8 @@ def cmd_beacon_start(args: argparse.Namespace) -> int:
     outcome = (
         _broadcast_beacon_outcome(update)
         if summary.get("target_kind") == "broadcast"
+        else "failed"
+        if update.get("ok") is False
         else "queued"
         if update.get("queued")
         else "sent"

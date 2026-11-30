@@ -16255,6 +16255,29 @@ def test_beacon_start_broadcast_reports_failed_first_update(
     assert "first update failed" in capsys.readouterr().out
 
 
+def test_beacon_start_peer_reports_refused_first_update(
+    tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(cli, "TauNode", _FakeBeaconNode)
+    _FakeBeaconNode.instances.clear()
+
+    def refused_update(self, beacon, **kwargs):
+        return {"ok": False, "refused": True, "error": "refused"}
+
+    monkeypatch.setattr(_FakeBeaconNode, "send_beacon_update", refused_update)
+    code = cli.main(
+        [
+            "beacon", "start", BEACON_PEER,
+            "--location", "34.05,-83.88 Rock Springs Park",
+            "--data-dir", str(tmp_path / "node"),
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "first update failed" in out
+    assert "first update sent" not in out
+
+
 def test_beacon_start_broadcast_reports_queued_first_update(
     tmp_path, capsys, monkeypatch
 ):
