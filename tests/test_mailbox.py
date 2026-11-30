@@ -2169,6 +2169,90 @@ def test_retired_group_poll_unvotes_persist_and_expire(tmp_path):
     assert reloaded.has_retired_group_poll_unvote(sender, group, target) is False
 
 
+def test_retired_group_poll_unvote_marker_carries_the_sequence(tmp_path):
+    # Qodo Warning 1 on #873: the marker compared send times only, so
+    # a vote at the same send time as a stored withdrawal — but a later
+    # inbox sequence — was still covered by the marker, and the next
+    # withdrawal was acknowledged as a duplicate while that vote stood.
+    # The marker now carries the stored copy's sequence, and the check
+    # orders by (send time, sequence) like the tally.
+    path = tmp_path / "mailbox.json"
+    box = Mailbox(path)
+    sender = "aa" * 32
+    group = "cc" * 16
+    target = {"author": "bb" * 32, "sent_at": 100.0}
+    assert (
+        box.record_retired_group_poll_unvote(
+            sender, group, target, 2500.0, 7
+        )
+        is True
+    )
+    # An equal-time vote with a later sequence is still standing: the
+    # marker does not cover the withdrawal that follows it.
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender,
+            group,
+            target,
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq=8,
+        )
+        is False
+    )
+    # An equal-time vote with the same or an earlier sequence is
+    # covered, like a strictly earlier vote.
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender,
+            group,
+            target,
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq=7,
+        )
+        is True
+    )
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender,
+            group,
+            target,
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq=3,
+        )
+        is True
+    )
+    # A marker recorded without a sequence reads as sequence 0, the
+    # earliest possible: it never claims to outrank a standing vote.
+    other_target = {"author": "bb" * 32, "sent_at": 101.0}
+    assert (
+        box.record_retired_group_poll_unvote(
+            sender, group, other_target, 2500.0
+        )
+        is True
+    )
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender,
+            group,
+            other_target,
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq=1,
+        )
+        is False
+    )
+    # A malformed sequence never matches a recorded marker.
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender,
+            group,
+            target,
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq="soon",
+        )
+        is False
+    )
+
+
 def test_group_poll_identities_bound_each_author(tmp_path):
     # One author flooding the pool with polls must not evict another
     # author's live identities.  Each author is bounded independently,
