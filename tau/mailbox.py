@@ -724,10 +724,12 @@ class OutboxEntry:
     # ``None`` means the text was never edited — the common case.
     edited_at: Optional[float] = None
     # Group-poll context: when present, this leg is a poll, a vote on
-    # one, or a close — a retry re-sends the same poll payload
-    # instead of plain chat (see ``TauNode._deliver_entry``).
+    # one, a withdrawal of a vote, or a close — a retry re-sends the
+    # same poll payload instead of plain chat (see
+    # ``TauNode._deliver_entry``).
     poll_options: Optional[List[str]] = None
     poll_vote: Optional[Dict[str, Any]] = None
+    poll_unvote: Optional[Dict[str, Any]] = None
     poll_close: Optional[Dict[str, Any]] = None
     # Queued-edit context: when present, this entry is an edit of a DM
     # or group message, not chat — a retry re-sends the same pre-signed
@@ -888,6 +890,8 @@ class OutboxEntry:
             payload["poll_options"] = list(self.poll_options)
         if self.poll_vote is not None:
             payload["poll_vote"] = dict(self.poll_vote)
+        if self.poll_unvote is not None:
+            payload["poll_unvote"] = dict(self.poll_unvote)
         if self.poll_close is not None:
             payload["poll_close"] = dict(self.poll_close)
         if self.edit is not None:
@@ -1044,14 +1048,18 @@ class OutboxEntry:
         except ProtocolError:
             poll_vote = None
         try:
+            poll_unvote = clean_group_poll_target(raw.get("poll_unvote"))
+        except ProtocolError:
+            poll_unvote = None
+        try:
             poll_close = clean_group_poll_target(raw.get("poll_close"))
         except ProtocolError:
             poll_close = None
         if sum(
             field is not None
-            for field in (poll_options, poll_vote, poll_close)
+            for field in (poll_options, poll_vote, poll_unvote, poll_close)
         ) > 1:
-            poll_options = poll_vote = poll_close = None
+            poll_options = poll_vote = poll_unvote = poll_close = None
         # A corrupt edit drops the payload but keeps kind "edit", so
         # the entry is dropped at delivery instead of ever sending its
         # display text as chat.
@@ -1118,6 +1126,7 @@ class OutboxEntry:
             beacon=beacon,
             poll_options=poll_options,
             poll_vote=poll_vote,
+            poll_unvote=poll_unvote,
             poll_close=poll_close,
             edit=edit,
             edit_id_hint=None if edit is not None else _raw_edit_id(raw.get("edit")),
@@ -1935,6 +1944,7 @@ class Mailbox:
         edited_at: Optional[float] = None,
         poll_options: Optional[List[str]] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
         edit: Optional[Dict[str, Any]] = None,
         reaction: Optional[Dict[str, Any]] = None,
@@ -1963,9 +1973,10 @@ class Mailbox:
         record's ``edited_at`` and a replayed older edit cannot
         rewind it.
 
-        ``poll_options`` / ``poll_vote`` / ``poll_close`` mark this
-        entry as one of a group or DM poll: a retry re-sends the same poll
-        payload instead of plain chat.  At most one may be set.
+        ``poll_options`` / ``poll_vote`` / ``poll_unvote`` / ``poll_close``
+        mark this entry as one of a group or DM poll: a retry re-sends
+        the same poll payload instead of plain chat.  At most one may
+        be set.
 
         ``edit`` marks this entry as a queued edit (see
         ``OutboxEntry.edit``): a retry re-sends the same pre-signed
@@ -1987,11 +1998,11 @@ class Mailbox:
         """
         if sum(
             field is not None
-            for field in (poll_options, poll_vote, poll_close)
+            for field in (poll_options, poll_vote, poll_unvote, poll_close)
         ) > 1:
             raise MailboxError(
                 "an outbox entry can carry only one of poll_options, "
-                "poll_vote, poll_close"
+                "poll_vote, poll_unvote, poll_close"
             )
         clean_edit: Optional[Dict[str, Any]] = None
         if edit is not None:
@@ -2001,6 +2012,7 @@ class Mailbox:
             if (
                 poll_options is not None
                 or poll_vote is not None
+                or poll_unvote is not None
                 or poll_close is not None
                 or location is not None
                 or contact is not None
@@ -2019,6 +2031,7 @@ class Mailbox:
             if (
                 poll_options is not None
                 or poll_vote is not None
+                or poll_unvote is not None
                 or poll_close is not None
                 or location is not None
                 or contact is not None
@@ -2037,6 +2050,7 @@ class Mailbox:
             if (
                 poll_options is not None
                 or poll_vote is not None
+                or poll_unvote is not None
                 or poll_close is not None
                 or location is not None
                 or contact is not None
@@ -2066,6 +2080,12 @@ class Mailbox:
                 clean_close = clean_group_poll_target(poll_close)
             except ProtocolError as exc:
                 raise MailboxError(f"invalid poll close: {exc}") from exc
+        clean_unvote: Optional[Dict[str, Any]] = None
+        if poll_unvote is not None:
+            try:
+                clean_unvote = clean_group_poll_target(poll_unvote)
+            except ProtocolError as exc:
+                raise MailboxError(f"invalid poll unvote: {exc}") from exc
         if len(to) != _DESTINATION_BYTES:
             raise MailboxError("destination hash must be 16 bytes")
         timestamp = now if now is not None else time.time()
@@ -2238,6 +2258,7 @@ class Mailbox:
                 beacon=cleaned_beacon,
                 poll_options=clean_options,
                 poll_vote=clean_vote,
+                poll_unvote=clean_unvote,
                 poll_close=clean_close,
                 edit=clean_edit,
                 reaction=clean_reaction,
@@ -4085,6 +4106,7 @@ def seal_message(
     retract: Optional[Dict[str, Any]] = None,
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     """Encrypt *text* to a recipient and sign it as the sender.
@@ -4111,12 +4133,12 @@ def seal_message(
     envelope, so a relayed copy still renders as a card exactly
     like a direct one; a malformed card is refused to seal, like a
     malformed pin.
-    ``poll_options`` / ``poll_vote`` / ``poll_close`` (at most one)
-    mark the envelope as a poll, a vote, or a close; they travel
-    inside the same signed envelope, so a relayed vote still counts
-    exactly like a direct one — without them a member's queued vote
-    to an announcements-only group arrives as a plain post and the
-    recipient drops it.
+    ``poll_options`` / ``poll_vote`` / ``poll_unvote`` / ``poll_close``
+    (at most one) mark the envelope as a poll, a vote, an unvote, or
+    a close; they travel inside the same signed envelope, so a relayed
+    vote still counts exactly like a direct one — without them a
+    member's queued vote to an announcements-only group arrives as a
+    plain post and the recipient drops it.
     ``reaction`` (``{\"token\", \"reaction_id\"}``) marks the envelope
     as a reaction leg of the message named by ``message_id``: the
     token, the signed reaction id and the signed send time (``sent_at``)
@@ -4383,16 +4405,19 @@ def seal_message(
     # applies (see parse_group_message).
     cleaned_options = _clean_group_poll_options_or_none(poll_options)
     cleaned_vote = _clean_group_poll_vote_or_none(poll_vote)
+    cleaned_unvote = _clean_group_poll_target_or_none(poll_unvote)
     cleaned_close = _clean_group_poll_target_or_none(poll_close)
     if sum(
         field is not None
-        for field in (cleaned_options, cleaned_vote, cleaned_close)
+        for field in (cleaned_options, cleaned_vote, cleaned_unvote, cleaned_close)
     ) > 1:
-        cleaned_options = cleaned_vote = cleaned_close = None
+        cleaned_options = cleaned_vote = cleaned_unvote = cleaned_close = None
     if cleaned_options is not None:
         inner["poll_options"] = cleaned_options
     if cleaned_vote is not None:
         inner["poll_vote"] = cleaned_vote
+    if cleaned_unvote is not None:
+        inner["poll_unvote"] = cleaned_unvote
     if cleaned_close is not None:
         inner["poll_close"] = cleaned_close
     canonical = encode(inner)
@@ -4639,18 +4664,23 @@ def _validated_sealed_message(payload: Dict[str, Any]) -> Dict[str, Any]:
         payload.get("poll_options")
     )
     sealed_vote = _clean_group_poll_vote_or_none(payload.get("poll_vote"))
+    sealed_unvote = _clean_group_poll_target_or_none(
+        payload.get("poll_unvote")
+    )
     sealed_close = _clean_group_poll_target_or_none(
         payload.get("poll_close")
     )
     if sum(
         field is not None
-        for field in (sealed_options, sealed_vote, sealed_close)
+        for field in (sealed_options, sealed_vote, sealed_unvote, sealed_close)
     ) > 1:
-        sealed_options = sealed_vote = sealed_close = None
+        sealed_options = sealed_vote = sealed_unvote = sealed_close = None
     if sealed_options is not None:
         result["poll_options"] = sealed_options
     if sealed_vote is not None:
         result["poll_vote"] = sealed_vote
+    if sealed_unvote is not None:
+        result["poll_unvote"] = sealed_unvote
     if sealed_close is not None:
         result["poll_close"] = sealed_close
     # A reaction leg rides the same way: without the token and the

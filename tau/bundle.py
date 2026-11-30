@@ -204,6 +204,7 @@ def build_bundle(
                 edited_at=entry.edited_at,
                 poll_options=entry.poll_options,
                 poll_vote=entry.poll_vote,
+                poll_unvote=entry.poll_unvote,
                 poll_close=entry.poll_close,
             )
         except MailboxError as exc:

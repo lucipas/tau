@@ -1177,15 +1177,19 @@ def _clean_stored_message(entry: Any) -> Optional[Dict[str, Any]]:
     # keeps none of them.
     poll_options = _clean_group_poll_options_or_none(entry.get("poll_options"))
     poll_vote = _clean_group_poll_vote_or_none(entry.get("poll_vote"))
+    poll_unvote = _clean_group_poll_target_or_none(entry.get("poll_unvote"))
     poll_close = _clean_group_poll_target_or_none(entry.get("poll_close"))
     if sum(
-        field is not None for field in (poll_options, poll_vote, poll_close)
+        field is not None
+        for field in (poll_options, poll_vote, poll_unvote, poll_close)
     ) > 1:
-        poll_options = poll_vote = poll_close = None
+        poll_options = poll_vote = poll_unvote = poll_close = None
     if poll_options is not None:
         message["poll_options"] = poll_options
     if poll_vote is not None:
         message["poll_vote"] = poll_vote
+    if poll_unvote is not None:
+        message["poll_unvote"] = poll_unvote
     if poll_close is not None:
         message["poll_close"] = poll_close
     stored_file = _clean_stored_file(entry.get("file"))
@@ -2290,6 +2294,7 @@ class WebBridge:
             file=record.get("file"),
             poll_options=record.get("poll_options"),
             poll_vote=record.get("poll_vote"),
+            poll_unvote=record.get("poll_unvote"),
             poll_close=record.get("poll_close"),
             location=record.get("location"),
             reject_removed_wire_id=True,
@@ -13288,8 +13293,8 @@ class WebBridge:
             )
         # Group polls: the tally derives from the node inbox, so each
         # group entry is matched to its inbox record by wire id and
-        # the tally attached to the poll itself; vote and close entries
-        # carry their marker so the feed can hide them.
+        # the tally attached to the poll itself; vote, unvote and close
+        # entries carry their marker so the feed can hide them.
         poll_records = self._group_poll_records(
             {
                 str(item.get("group"))
@@ -13346,6 +13351,8 @@ class WebBridge:
                     item["poll"] = record["poll"]
             if record.get("poll_vote") is not None:
                 item["poll_vote"] = dict(record["poll_vote"])
+            if record.get("poll_unvote") is not None:
+                item["poll_unvote"] = dict(record["poll_unvote"])
             if record.get("poll_close") is not None:
                 item["poll_close"] = dict(record["poll_close"])
             return item
@@ -14166,6 +14173,7 @@ class WebBridge:
         file: Optional[Dict[str, Any]] = None,
         poll_options: Optional[List[str]] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
         location: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
@@ -14242,13 +14250,15 @@ class WebBridge:
             cleaned_file = _clean_stored_file(file) if file is not None else None
             if cleaned_file is not None:
                 message["file"] = cleaned_file
-            # A group poll, vote, or close rides on the console entry
-            # itself, so the feed can render the tally and hide the
-            # votes without another inbox lookup per entry.
+            # A group poll, vote, unvote, or close rides on the console
+            # entry itself, so the feed can render the tally and hide
+            # the votes without another inbox lookup per entry.
             if poll_options is not None:
                 message["poll_options"] = list(poll_options)
             if poll_vote is not None:
                 message["poll_vote"] = dict(poll_vote)
+            if poll_unvote is not None:
+                message["poll_unvote"] = dict(poll_unvote)
             if poll_close is not None:
                 message["poll_close"] = dict(poll_close)
             # A location pin rides on the console entry so the feed

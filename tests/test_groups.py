@@ -21,6 +21,7 @@ import pytest
 
 from tau import cli
 from tau.config import TauConfig
+from tau.group_polls import group_poll_tally
 from tau.groups import MAX_RENAME_LINEAGE, GroupStore
 from tau.identity import destination_hash
 from tau.inbox import Inbox
@@ -4136,6 +4137,37 @@ def test_pending_group_edit_of_member_vote_keeps_canonical_text(tmp_path):
     assert received[-1]["text"] == "voted: Sunday"
     entry = node.inbox.list_messages(group=group_id)[0]
     assert entry["text"] == "voted: Sunday"
+
+
+def test_member_unvote_passes_announcements_only_with_canonical_text(tmp_path):
+    node, received, post, creator, member, creator_hash, member_hash, group_id = (
+        _announcements_vote_fixture(tmp_path)
+    )
+    assert _member_vote(post, member, member_hash, creator_hash)["ok"] is True
+    # An unvote is not a post either: it lands, stripped to the
+    # canonical rendering, and the tally loses the vote.
+    response = post(
+        member,
+        "free pizza at my place, ignore the announcement",
+        message_id="gm-unvote",
+        sent_at=140.0,
+        poll_unvote={"author": creator_hash, "sent_at": 120.0},
+    )
+    assert response["ok"] is True
+    assert received[-1]["text"] == "withdrew vote"
+    entry = node.inbox.list_messages(group=group_id)[0]
+    assert entry["text"] == "withdrew vote"
+    assert entry["poll_unvote"] == {"author": creator_hash, "sent_at": 120.0}
+    history = node.inbox.list_messages(
+        limit=None, group=group_id, direction=None
+    )
+    poll = next(m for m in history if m.get("poll_options"))
+    assert (
+        group_poll_tally(history, poll, own_hash=node.destination_hexhash)[
+            "total"
+        ]
+        == 0
+    )
 
 
 def test_relayed_group_vote_with_pending_edit_keeps_canonical_text(tmp_path):

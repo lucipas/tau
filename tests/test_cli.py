@@ -10373,6 +10373,9 @@ def test_parser_group_poll_vote_close_poll():
     assert args.func is cli.cmd_group_vote
     assert args.poll == "pppp"
     assert args.option == "2"
+    args = parser.parse_args(["group", "unvote", "weekend", "pppp"])
+    assert args.func is cli.cmd_group_unvote
+    assert args.poll == "pppp"
     args = parser.parse_args(["group", "close-poll", "weekend", "pppp"])
     assert args.func is cli.cmd_group_close_poll
 
@@ -11061,6 +11064,144 @@ def test_group_close_poll_happy_path(tmp_path, capsys, monkeypatch):
         "sent_at": 1000.0,
     }
     assert "closed the poll" in capsys.readouterr().out
+
+
+def _seed_group_unvote_conversation(tmp_path, capsys, *, vote=True, close=False):
+    """Alice's node, a weekend group, her poll, her vote, maybe a close."""
+    data_dir = _init_node(tmp_path, "node", "alice")
+    capsys.readouterr()
+    own_hash = _id_destination(data_dir, capsys)
+    from tau.groups import GroupStore
+
+    store = GroupStore(data_dir / "groups.json")
+    group = store.create(
+        "weekend", [own_hash, "cd" * 16], created_by=own_hash
+    )
+    config = TauConfig.resolve(data_dir=data_dir, name="alice")
+    inbox = Inbox(config.inbox_path)
+    inbox.append(
+        {
+            "from": "alice",
+            "destination": "",
+            "text": "which day?",
+            "sent_at": 1001.0,
+            "received_at": 1001.0,
+            "id": "p" * 32,
+            "kind": "group",
+            "group": group["id"],
+            "group_name": "weekend",
+            "direction": "out",
+            "leg_sent_at": 1000.0,
+            "poll_options": ["Saturday", "Sunday"],
+        }
+    )
+    if vote:
+        inbox.append(
+            {
+                "from": "alice",
+                "destination": "",
+                "text": "voted: Saturday",
+                "sent_at": 1002.0,
+                "received_at": 1002.0,
+                "id": "v" * 32,
+                "kind": "group",
+                "group": group["id"],
+                "group_name": "weekend",
+                "direction": "out",
+                "leg_sent_at": 1002.0,
+                "poll_vote": {
+                    "target": {"author": own_hash, "sent_at": 1000.0},
+                    "option": 0,
+                },
+            }
+        )
+    if close:
+        inbox.append(
+            {
+                "from": "alice",
+                "destination": "",
+                "text": "closed the poll",
+                "sent_at": 1004.0,
+                "received_at": 1004.0,
+                "id": "c" * 31 + "1",
+                "kind": "group",
+                "group": group["id"],
+                "group_name": "weekend",
+                "direction": "out",
+                "leg_sent_at": 1004.0,
+                "poll_close": {"author": own_hash, "sent_at": 1000.0},
+            }
+        )
+    return data_dir, group, own_hash
+
+
+def test_group_unvote_happy_path(tmp_path, capsys, monkeypatch):
+    data_dir, group, own_hash = _seed_group_unvote_conversation(tmp_path, capsys)
+    monkeypatch.setattr(cli, "TauNode", _FakeGroupSendNode)
+    _FakeGroupSendNode.instances.clear()
+    code = cli.main(
+        [
+            "group",
+            "unvote",
+            "--data-dir",
+            str(data_dir),
+            "weekend",
+            "pppp",
+        ]
+    )
+    assert code == 0
+    node = _FakeGroupSendNode.instances[0]
+    assert node.send_kwargs[0]["poll_unvote"] == {
+        "author": own_hash,
+        "sent_at": 1000.0,
+    }
+    assert node.send_kwargs[0]["poll_vote"] is None
+    assert node.send_kwargs[0]["poll_close"] is None
+    assert "withdrew your vote on 'which day?'" in capsys.readouterr().out
+
+
+def test_group_unvote_refuses_without_standing_vote(
+    tmp_path, capsys, monkeypatch
+):
+    data_dir, group, own_hash = _seed_group_unvote_conversation(
+        tmp_path, capsys, vote=False
+    )
+    monkeypatch.setattr(cli, "TauNode", _FakeGroupSendNode)
+    _FakeGroupSendNode.instances.clear()
+    code = cli.main(
+        [
+            "group",
+            "unvote",
+            "--data-dir",
+            str(data_dir),
+            "weekend",
+            "pppp",
+        ]
+    )
+    assert code == 2
+    assert "you have no vote on this poll to withdraw" in capsys.readouterr().err
+    assert _FakeGroupSendNode.instances == []
+
+
+def test_group_unvote_refuses_closed_poll(tmp_path, capsys, monkeypatch):
+    data_dir, group, own_hash = _seed_group_unvote_conversation(
+        tmp_path, capsys, close=True
+    )
+    monkeypatch.setattr(cli, "TauNode", _FakeGroupSendNode)
+    _FakeGroupSendNode.instances.clear()
+    code = cli.main(
+        [
+            "group",
+            "unvote",
+            "--data-dir",
+            str(data_dir),
+            "weekend",
+            "pppp",
+        ]
+    )
+    assert code == 2
+    assert "this poll is closed" in capsys.readouterr().err
+    assert _FakeGroupSendNode.instances == []
 
 
 def test_group_messages_renders_poll_tally_and_hides_votes(

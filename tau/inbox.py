@@ -282,8 +282,8 @@ def _valid_record(raw: Any) -> Optional[Dict[str, Any]]:
             kind = DEFAULT_MESSAGE_KIND
         record["kind"] = kind
     if record["kind"] in ("group", "chat"):
-        # A group or DM poll, vote, or close rides on the record
-        # itself so the tally derives from stored history; a
+        # A group or DM poll, vote, unvote, or close rides on the
+        # record itself so the tally derives from stored history; a
         # malformed field drops instead of the record — the message
         # still reads as plain chat.  Only one poll field is ever
         # set (the wire forbids more); a hand-edited record carrying
@@ -292,16 +292,19 @@ def _valid_record(raw: Any) -> Optional[Dict[str, Any]]:
             raw.get("poll_options")
         )
         poll_vote = _clean_group_poll_vote_or_none(raw.get("poll_vote"))
+        poll_unvote = _clean_group_poll_target_or_none(raw.get("poll_unvote"))
         poll_close = _clean_group_poll_target_or_none(raw.get("poll_close"))
         if sum(
             field is not None
-            for field in (poll_options, poll_vote, poll_close)
+            for field in (poll_options, poll_vote, poll_unvote, poll_close)
         ) > 1:
-            poll_options = poll_vote = poll_close = None
+            poll_options = poll_vote = poll_unvote = poll_close = None
         if poll_options is not None:
             record["poll_options"] = poll_options
         if poll_vote is not None:
             record["poll_vote"] = poll_vote
+        if poll_unvote is not None:
+            record["poll_unvote"] = poll_unvote
         if poll_close is not None:
             record["poll_close"] = poll_close
     return record
@@ -1305,6 +1308,7 @@ class Inbox:
         beacon: Optional[Dict[str, Any]] = None,
         poll_options: Optional[Any] = None,
         poll_vote: Optional[str] = None,
+        poll_unvote: Optional[Any] = None,
         poll_close: Optional[bool] = None,
         kind: Optional[str] = None,
         direction: Optional[str] = None,
@@ -1339,6 +1343,7 @@ class Inbox:
             "beacon": beacon,
             "poll_options": poll_options,
             "poll_vote": poll_vote,
+            "poll_unvote": poll_unvote,
             "poll_close": poll_close,
         }
         if kind is not None:

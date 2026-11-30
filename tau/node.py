@@ -275,15 +275,16 @@ def _group_announcements_blocks_post(
     own_hash: str,
     *,
     poll_vote: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """True when *own_hash* may not post to *group* right now.
 
     An announcements-only group admits posts only from its creator.
-    Poll votes and poll closes are not posts — members keep voting —
-    and reactions, retracts and edits travel on separate request
-    types, so they are unaffected.  A group with no recorded setting
-    reads as open.
+    Poll votes, unvotes and poll closes are not posts — members keep
+    voting — and reactions, retracts and edits travel on separate
+    request types, so they are unaffected.  A group with no recorded
+    setting reads as open.
 
     The exemption covers the vote itself, not whatever rides with
     it: a vote marker must not smuggle a post past the receive
@@ -295,6 +296,7 @@ def _group_announcements_blocks_post(
         group.get("announcements_only")
         and (group.get("creator") or "").lower() != (own_hash or "").lower()
         and poll_vote is None
+        and poll_unvote is None
         and poll_close is None
     )
 
@@ -3877,14 +3879,15 @@ class TauNode:
             # beyond the close itself is refused content, not a close.
             # Rewrite it to the canonical close, exactly like the
             # announcements-only path does for votes and closes — and
-            # drop any poll or vote riding with it, so a smuggled poll
-            # cannot render either.  The tally reads poll_close, never
+            # drop any poll, vote or unvote riding with it, so a smuggled
+            # poll cannot render either.  The tally reads poll_close, never
             # this text, so the close still counts.
             message["text"] = self._announcements_vote_text(
-                group["id"], None, message.get("poll_close")
+                group["id"], None, None, message.get("poll_close")
             )
             message["poll_options"] = None
             message["poll_vote"] = None
+            message["poll_unvote"] = None
             message["location"] = None
             message["contact"] = None
             message["beacon"] = None
@@ -3894,12 +3897,13 @@ class TauNode:
             group.get("announcements_only")
             and caller_hash.lower() != (group.get("creator") or "").lower()
             and message.get("poll_vote") is None
+            and message.get("poll_unvote") is None
             and message.get("poll_close") is None
         ):
             # Announcements-only is enforced on receipt as well as on
             # send: a member's post must not land even from a client
             # that never learned the setting (or chose to ignore it).
-            # Votes and poll closes are not posts — members keep
+            # Votes, unvotes and poll closes are not posts — members keep
             # voting — and reactions, retracts and edits travel on
             # separate request types, so they are unaffected.
             log.info(
@@ -3917,16 +3921,18 @@ class TauNode:
             and (caller_hash or "").lower() != (group.get("creator") or "").lower()
             and (
                 message.get("poll_vote") is not None
+                or message.get("poll_unvote") is not None
                 or message.get("poll_close") is not None
             )
         ):
-            # A member's vote or close is not a post, so it passes —
-            # but only as a vote: strip whatever text, pin or quote
-            # rode with the marker before the record is built, or the
-            # exemption smuggles a post into the group.
+            # A member's vote, unvote or close is not a post, so it
+            # passes — but only as that marker: strip whatever text,
+            # pin or quote rode with it before the record is built, or
+            # the exemption smuggles a post into the group.
             message["text"] = self._announcements_vote_text(
                 group["id"],
                 message.get("poll_vote"),
+                message.get("poll_unvote"),
                 message.get("poll_close"),
             )
             message["location"] = None
@@ -3976,6 +3982,8 @@ class TauNode:
                 record["poll_options"] = message["poll_options"]
             if message.get("poll_vote") is not None:
                 record["poll_vote"] = message["poll_vote"]
+            if message.get("poll_unvote") is not None:
+                record["poll_unvote"] = message["poll_unvote"]
             if message.get("poll_close") is not None:
                 record["poll_close"] = message["poll_close"]
             if message.get("edited_at") is not None:
@@ -6853,35 +6861,45 @@ class TauNode:
             return None
         if (author_hash or "").lower() == (group.get("creator") or "").lower():
             return None
-        if record.get("poll_vote") is None and record.get("poll_close") is None:
+        if (
+            record.get("poll_vote") is None
+            and record.get("poll_unvote") is None
+            and record.get("poll_close") is None
+        ):
             return None
         return self._announcements_vote_text(
-            group["id"], record.get("poll_vote"), record.get("poll_close")
+            group["id"],
+            record.get("poll_vote"),
+            record.get("poll_unvote"),
+            record.get("poll_close"),
         )
 
     def _announcements_vote_text(
         self,
         group_id: str,
         poll_vote: Optional[Dict[str, Any]],
-        poll_close: Optional[Dict[str, Any]],
+        poll_unvote: Optional[Dict[str, Any]] = None,
+        poll_close: Optional[Dict[str, Any]] = None,
     ) -> str:
-        """Display text for a member's vote or close in an announcements-only group.
+        """Display text for a member's vote, unvote or close in an announcements-only group.
 
         A vote is not a post, but its marker must not smuggle one
         in: a member can attach a valid vote to arbitrary text, a
         pin, or a quote, and the receive check lets the marker
         through.  So the stored copy is rewritten to the vote
         itself — the canonical ``voted: <option>`` rendering when
-        the poll is known locally (and ``closed the poll`` for a
-        close), empty when it is not.  An empty rendering is never
-        stored: the inbox needs text, so a vote whose poll is not
-        known yet fails the append and the sender retries once the
-        poll arrives.  The tally reads ``poll_vote`` /
-        ``poll_close``, never this text, so the vote still counts
-        exactly like a direct one.
+        the poll is known locally (``withdrew vote`` for an unvote,
+        and ``closed the poll`` for a close), empty when it is not.
+        An empty rendering is never stored: the inbox needs text, so
+        a vote whose poll is not known yet fails the append and the
+        sender retries once the poll arrives.  The tally reads
+        ``poll_vote`` / ``poll_unvote`` / ``poll_close``, never this
+        text, so the vote still counts exactly like a direct one.
         """
         if poll_close is not None:
             return "closed the poll"
+        if poll_unvote is not None:
+            return "withdrew vote"
         if poll_vote is None:
             return ""
         target = poll_vote.get("target") or {}
@@ -8614,7 +8632,7 @@ class TauNode:
                             entry.id,
                         )
                 return False
-            if fresh.poll_vote is None and fresh.poll_close is None:
+            if fresh.poll_vote is None and fresh.poll_unvote is None and fresh.poll_close is None:
                 # This recipient was removed from the group after the
                 # leg was queued: the roster change retired the leg's
                 # id, but the leg's own roster still names them, so
@@ -8622,7 +8640,7 @@ class TauNode:
                 # Drop the leg instead of delivering a post to someone
                 # no longer in the group, and forget its sent record
                 # so it does not linger as an undelivered message.
-                # Votes and poll closes are not posts — they act on a
+                # Votes, unvotes and poll closes are not posts — they act on a
                 # poll the member already holds — so they still go out.
                 if self._queued_group_recipient_removed(
                     fresh.group_id, peer.hexhash
@@ -8688,6 +8706,7 @@ class TauNode:
                 beacon=fresh.beacon,
                 poll_options=fresh.poll_options,
                 poll_vote=fresh.poll_vote,
+                poll_unvote=fresh.poll_unvote,
                 poll_close=fresh.poll_close,
             )
             # Re-read the topic at retry time, not queue time: a topic
@@ -8702,7 +8721,7 @@ class TauNode:
             # topic: a setting changed after queueing travels with the
             # retry.  A queued member post is not delivered once the
             # group has gone announcements-only — it stays queued until
-            # its TTL, like any undeliverable leg.  Votes and poll
+            # its TTL, like any undeliverable leg.  Votes, unvotes and poll
             # closes are not posts, so they still go out.
             announcements = self._current_group_announcements(fresh.group_id)
             ann_only, ann_at = (
@@ -8713,6 +8732,7 @@ class TauNode:
                 and self.destination_hexhash.lower()
                 != (fresh.group_creator or "").lower()
                 and fresh.poll_vote is None
+                and fresh.poll_unvote is None
                 and fresh.poll_close is None
             ):
                 log.info(
@@ -9239,7 +9259,7 @@ class TauNode:
             # Do not leave a sealed copy with a holder for a member
             # post queued before the group went announcements-only:
             # the recipient drops it on receipt, so depositing it only
-            # spends the holder's quota.  Votes and poll closes are not
+            # spends the holder's quota.  Votes, unvotes and poll closes are not
             # posts, so they still deposit — and neither is a retract,
             # which revises the author's own post rather than adding one.
             announcements = self._current_group_announcements(fresh.group_id)
@@ -9249,6 +9269,7 @@ class TauNode:
                 and self.destination_hexhash.lower()
                 != (fresh.group_creator or "").lower()
                 and fresh.poll_vote is None
+                and fresh.poll_unvote is None
                 and fresh.poll_close is None
             ):
                 log.info(
@@ -9284,6 +9305,7 @@ class TauNode:
             fresh.group_id is not None
             and not is_retract
             and fresh.poll_vote is None
+            and fresh.poll_unvote is None
             and fresh.poll_close is None
             and self._queued_group_recipient_removed(
                 fresh.group_id, fresh.to_hex
@@ -9454,6 +9476,7 @@ class TauNode:
                 retract=sealed_retract,
                 poll_options=fresh.poll_options,
                 poll_vote=fresh.poll_vote,
+                poll_unvote=fresh.poll_unvote,
                 poll_close=fresh.poll_close,
             )
             payload = build_mail_store(
@@ -10193,6 +10216,7 @@ class TauNode:
                 beacon=message.get("beacon"),
                 poll_options=message.get("poll_options"),
                 poll_vote=message.get("poll_vote"),
+                poll_unvote=message.get("poll_unvote"),
                 poll_close=message.get("poll_close"),
                 kind=message.get("kind") or None,
                 direction="in",
@@ -10924,13 +10948,14 @@ class TauNode:
             if pinned.get("retired_poll_close"):
                 # Same as the live path: a close accepted under a
                 # retired id must not smuggle a post — rewrite it to
-                # the canonical close and drop any poll or vote riding
-                # with it.
+                # the canonical close and drop any poll, vote or unvote
+                # riding with it.
                 message["text"] = self._announcements_vote_text(
-                    pinned["id"], None, message.get("poll_close")
+                    pinned["id"], None, None, message.get("poll_close")
                 )
                 message["poll_options"] = None
                 message["poll_vote"] = None
+                message["poll_unvote"] = None
                 message["location"] = None
                 message["contact"] = None
                 message["beacon"] = None
@@ -10940,6 +10965,7 @@ class TauNode:
                 pinned.get("announcements_only")
                 and (sender or "").lower() != (pinned.get("creator") or "").lower()
                 and message.get("poll_vote") is None
+                and message.get("poll_unvote") is None
                 and message.get("poll_close") is None
             ):
                 # Same rule as the live path: a member's post to an
@@ -10957,15 +10983,17 @@ class TauNode:
                 and (sender or "").lower() != (pinned.get("creator") or "").lower()
                 and (
                     message.get("poll_vote") is not None
+                    or message.get("poll_unvote") is not None
                     or message.get("poll_close") is not None
                 )
             ):
-                # Same as the live path: a member's vote or close
-                # passes, but only as a vote — strip whatever text,
-                # pin or quote rode with the marker.
+                # Same as the live path: a member's vote, unvote or
+                # close passes, but only as that marker — strip
+                # whatever text, pin or quote rode with it.
                 message["text"] = self._announcements_vote_text(
                     pinned["id"],
                     message.get("poll_vote"),
+                    message.get("poll_unvote"),
                     message.get("poll_close"),
                 )
                 message["location"] = None
@@ -11000,6 +11028,8 @@ class TauNode:
             record["poll_options"] = message["poll_options"]
         if message.get("poll_vote") is not None:
             record["poll_vote"] = message["poll_vote"]
+        if message.get("poll_unvote") is not None:
+            record["poll_unvote"] = message["poll_unvote"]
         if message.get("poll_close") is not None:
             record["poll_close"] = message["poll_close"]
         if message.get("edited_at") is not None:
@@ -12016,6 +12046,7 @@ class TauNode:
         send_after: Optional[float] = None,
         poll_options: Optional[List[str]] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
         location: Optional[Dict[str, Any]] = None,
         beacon: Optional[Dict[str, Any]] = None,
@@ -12071,10 +12102,11 @@ class TauNode:
         question and the options ride on every leg (validated with
         the Tan poll rules — 2-8 distinct, short, normalised
         choices).  ``poll_vote`` casts a vote for one option of the
-        poll its target names, and ``poll_close`` closes that poll;
-        both ride on every leg the same way, and a queued leg
+        poll its target names, ``poll_unvote`` withdraws the sender's
+        standing vote on that poll, and ``poll_close`` closes that
+        poll; all ride on every leg the same way, and a queued leg
         re-sends the same poll payload on retry.  At most one of the
-        three may be set.
+        four may be set.
 
         ``location`` pins a place on the message (see
         :func:`clean_location`): it rides on every leg, through
@@ -12096,6 +12128,7 @@ class TauNode:
             group,
             self.destination_hexhash,
             poll_vote=poll_vote,
+            poll_unvote=poll_unvote,
             poll_close=poll_close,
         ):
             raise NodeError(
@@ -12104,11 +12137,11 @@ class TauNode:
         normalized = normalize_message(text)
         if sum(
             field is not None
-            for field in (poll_options, poll_vote, poll_close)
+            for field in (poll_options, poll_vote, poll_unvote, poll_close)
         ) > 1:
             raise NodeError(
                 "a group message can carry only one of poll_options, "
-                "poll_vote, poll_close"
+                "poll_vote, poll_unvote, poll_close"
             )
         cleaned_options: Optional[List[str]] = None
         if poll_options is not None:
@@ -12128,6 +12161,12 @@ class TauNode:
                 cleaned_close = clean_group_poll_target(poll_close)
             except ProtocolError as exc:
                 raise NodeError(f"invalid poll close: {exc}") from exc
+        cleaned_unvote: Optional[Dict[str, Any]] = None
+        if poll_unvote is not None:
+            try:
+                cleaned_unvote = clean_group_poll_target(poll_unvote)
+            except ProtocolError as exc:
+                raise NodeError(f"invalid poll unvote: {exc}") from exc
         if send_after is not None:
             if isinstance(send_after, bool) or not isinstance(
                 send_after, (int, float)
@@ -12228,6 +12267,7 @@ class TauNode:
                 expires_at=expires_at,
                 poll_options=cleaned_options,
                 poll_vote=cleaned_vote,
+                poll_unvote=cleaned_unvote,
                 poll_close=cleaned_close,
                 location=cleaned_location,
                 contact=cleaned_contact,
@@ -12297,6 +12337,7 @@ class TauNode:
                         beacon=cleaned_beacon,
                         poll_options=cleaned_options,
                         poll_vote=cleaned_vote,
+                        poll_unvote=cleaned_unvote,
                         poll_close=cleaned_close,
                     )
                 except MailboxError as queue_exc:
@@ -12351,6 +12392,7 @@ class TauNode:
                 expires_at=expires_at,
                 poll_options=cleaned_options,
                 poll_vote=cleaned_vote,
+                poll_unvote=cleaned_unvote,
                 poll_close=cleaned_close,
                 location=cleaned_location,
                 contact=cleaned_contact,
@@ -12406,6 +12448,7 @@ class TauNode:
                         beacon=cleaned_beacon,
                         poll_options=cleaned_options,
                         poll_vote=cleaned_vote,
+                        poll_unvote=cleaned_unvote,
                         poll_close=cleaned_close,
                     )
                 except MailboxError as queue_exc:
@@ -12556,6 +12599,7 @@ class TauNode:
                         beacon=cleaned_beacon,
                         poll_options=cleaned_options,
                         poll_vote=cleaned_vote,
+                        poll_unvote=cleaned_unvote,
                         poll_close=cleaned_close,
                     )
                 except MailboxError as queue_exc:
@@ -12660,6 +12704,11 @@ class TauNode:
                     **(
                         {"poll_close": cleaned_close}
                         if cleaned_close is not None
+                        else {}
+                    ),
+                    **(
+                        {"poll_unvote": cleaned_unvote}
+                        if cleaned_unvote is not None
                         else {}
                     ),
                 }

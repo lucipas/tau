@@ -1155,6 +1155,17 @@ def test_group_poll_vote_and_close_roundtrip():
         **_poll_group_kwargs(),
     )
     assert parse_group_message(close_data)["poll_close"] == target
+    unvote_data = encode_group_message(
+        "withdrew vote",
+        message_id="e" * 32,
+        poll_unvote=target,
+        **_poll_group_kwargs(),
+    )
+    parsed = parse_group_message(unvote_data)
+    assert parsed["poll_unvote"] == target
+    assert parsed["poll_vote"] is None
+    assert parsed["poll_options"] is None
+    assert parsed["poll_close"] is None
 
 
 def test_group_poll_rejects_two_poll_fields():
@@ -1162,6 +1173,16 @@ def test_group_poll_rejects_two_poll_fields():
         encode_group_message(
             "which day?",
             poll_options=["Saturday", "Sunday"],
+            poll_vote={
+                "target": {"author": "ab" * 16, "sent_at": 1.0},
+                "option": 0,
+            },
+            **_poll_group_kwargs(),
+        )
+    with pytest.raises(ProtocolError):
+        encode_group_message(
+            "withdrew vote",
+            poll_unvote={"author": "ab" * 16, "sent_at": 1.0},
             poll_vote={
                 "target": {"author": "ab" * 16, "sent_at": 1.0},
                 "option": 0,

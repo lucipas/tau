@@ -68,13 +68,14 @@ export default function OutboxPanel({
   }
 
   // Only a still-scheduled plain message can be edited: poll, vote,
-  // close and beacon legs carry no plain text, and a due or
+  // unvote, close and beacon legs carry no plain text, and a due or
   // retry-queued entry is no longer waiting on its send time.
   function isEditable(entry: OutboxEntry) {
     return (
       entry.send_after != null &&
       entry.poll_options == null &&
       entry.poll_vote == null &&
+      entry.poll_unvote == null &&
       entry.poll_close == null &&
       entry.beacon == null
     );

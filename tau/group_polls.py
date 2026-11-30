@@ -123,6 +123,17 @@ def is_group_poll_close(record: Dict[str, Any]) -> bool:
     return True
 
 
+def is_group_poll_unvote(record: Dict[str, Any]) -> bool:
+    """True when *record* withdraws a vote on a group poll."""
+    if record.get("kind") != "group":
+        return False
+    try:
+        clean_group_poll_target(record.get("poll_unvote"))
+    except ProtocolError:
+        return False
+    return True
+
+
 def poll_identity(
     record: Dict[str, Any], own_hash: Optional[str]
 ) -> Optional[PollIdentity]:
@@ -231,6 +242,7 @@ def _poll_tally(
     own_hash: Optional[str] = None,
     is_vote: Any = None,
     is_close: Any = None,
+    is_unvote: Any = None,
     conversation_field: str = "group",
 ) -> Dict[str, Any]:
     """Derive a poll's tally from the conversation's stored messages.
@@ -239,12 +251,13 @@ def _poll_tally(
     is the poll record.  The conversation is the field that keys the
     history — ``"group"`` for a group poll, ``"destination"`` (the
     peer) for a DM poll — and ``is_vote`` / ``is_close`` pick the
-    vote and close records out of it.  Returns the options, the vote
-    count per option, the total number of voters, whether the poll is
-    closed, and one voter record per standing vote — ``{"author",
-    "name", "option", "voted_at"}``, newest vote first — plus this
-    node's own standing vote under ``"my_vote"`` (an option index,
-    or ``None``).
+    vote and close records out of it, while ``is_unvote`` (group
+    polls only) picks the records that withdraw a vote.  Returns the
+    options, the vote count per option, the total number of voters,
+    whether the poll is closed, and one voter record per standing
+    vote — ``{"author", "name", "option", "voted_at"}``, newest vote
+    first — plus this node's own standing vote under ``"my_vote"``
+    (an option index, or ``None``).
     """
     options = _clean_poll_options(poll.get("poll_options"))
     identity = poll_identity(poll, own_hash)
@@ -278,20 +291,27 @@ def _poll_tally(
             continue
         if cutoff is None or close_at < cutoff:
             cutoff = close_at
-    # One standing vote per voter: the latest by send time, then by
-    # arrival order, wins — voting again changes your vote.
+    # One standing vote per voter: the latest word wins, whether it
+    # is a vote or an unvote — voting again changes your vote, and
+    # unvoting withdraws it, leaving no standing vote behind.  An
+    # unvote stamped after the close cutoff is ignored like a late
+    # vote: the tally froze at the close.
     standing: Dict[str, Dict[str, Any]] = {}
     for record in messages:
-        if record.get(conversation_field) != conversation or not is_vote(
-            record
-        ):
+        if record.get(conversation_field) != conversation:
             continue
-        vote = record["poll_vote"]
-        target = vote["target"]
+        vote = None
+        unvote = None
+        if is_vote is not None and is_vote(record):
+            vote = record["poll_vote"]
+        elif is_unvote is not None and is_unvote(record):
+            unvote = record["poll_unvote"]
+        else:
+            continue
+        # A vote wraps its target with the option; an unvote (like a
+        # close) is the target itself.
+        target = vote["target"] if vote is not None else unvote
         if (target["author"], target["sent_at"]) != identity:
-            continue
-        option = vote["option"]
-        if not 0 <= option < len(options):
             continue
         sent_at = _logical_sent_at(record)
         if sent_at is None:
@@ -303,7 +323,12 @@ def _poll_tally(
             continue
         key = (sent_at, int(record.get("seq") or 0))
         previous = standing.get(voter)
-        if previous is None or key > previous["_key"]:
+        if previous is not None and key <= previous["_key"]:
+            continue
+        if vote is not None:
+            option = vote["option"]
+            if not 0 <= option < len(options):
+                continue
             standing[voter] = {
                 "_key": key,
                 "author": voter,
@@ -311,6 +336,11 @@ def _poll_tally(
                 "option": option,
                 "voted_at": sent_at,
             }
+        else:
+            # The voter's latest word is an unvote: no standing vote
+            # — but the key stays, so an older vote cannot resurrect
+            # under it, and a later vote can still replace it.
+            standing[voter] = {"_key": key, "option": None}
     voters = [
         {
             "author": vote["author"],
@@ -319,7 +349,11 @@ def _poll_tally(
             "voted_at": vote["voted_at"],
         }
         for vote in sorted(
-            standing.values(),
+            (
+                vote
+                for vote in standing.values()
+                if vote.get("option") is not None
+            ),
             key=lambda vote: (
                 -vote["voted_at"],
                 vote["name"].lower(),
@@ -334,7 +368,7 @@ def _poll_tally(
     if own_hash is not None:
         own = standing.get(own_hash.lower())
         if own is not None:
-            my_vote = own["option"]
+            my_vote = own.get("option")
     return {
         "options": options,
         "counts": counts,
@@ -362,6 +396,7 @@ def group_poll_tally(
         own_hash=own_hash,
         is_vote=is_group_poll_vote,
         is_close=is_group_poll_close,
+        is_unvote=is_group_poll_unvote,
         conversation_field="group",
     )
 
@@ -396,8 +431,8 @@ def attach_group_poll_tallies(
 ) -> None:
     """Attach a ``poll`` tally to each group-poll record, in place.
 
-    Vote and close records are left untouched — callers hide them
-    from listings and render the tally on the poll instead.
+    Vote, unvote and close records are left untouched — callers hide
+    them from listings and render the tally on the poll instead.
     """
     for record in messages:
         if is_group_poll(record):
