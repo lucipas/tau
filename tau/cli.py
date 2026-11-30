@@ -17101,9 +17101,24 @@ def cmd_send(args: argparse.Namespace) -> int:
     except ProtocolError as exc:
         raise NodeError(str(exc)) from exc
     expires_at = None
+    expire_seconds = None
     expire_text = getattr(args, "expire", None)
     if expire_text is not None:
-        expires_at = time.time() + _parse_duration(expire_text)
+        expire_seconds = _parse_duration(expire_text)
+        expires_at = time.time() + expire_seconds
+    if (
+        close_after_text is not None
+        and expire_seconds is not None
+        and close_after_seconds >= expire_seconds
+    ):
+        # An expired poll is purged from the recipient's inbox, so a
+        # close due after its expiry would have no poll to show closed.
+        print(
+            "error: --close-after must be shorter than --expire — the "
+            "poll would expire before it closes",
+            file=sys.stderr,
+        )
+        return 2
     send_after = None
     delay_text = getattr(args, "delay", None)
     if delay_text is not None:
@@ -17184,6 +17199,8 @@ def _register_dm_poll_close(
     config: TauConfig,
     results: List[Dict[str, Any]],
     close_after_seconds: float,
+    *,
+    expires_at: Optional[float] = None,
 ) -> List[float]:
     """Schedule the close for each just-posted DM poll leg.
 
@@ -17210,11 +17227,13 @@ def _register_dm_poll_close(
         return registered
     inbox = Inbox(config.inbox_path)
     for result in results:
-        # The same went-out rule the DM poll report uses: queued
-        # counts, and a direct delivery keeps no "delivered" key, so
-        # delivered is "ok" and not queued and not explicitly
-        # undelivered.
-        if not result.get("ok", True) or result.get("delivered") is False:
+        # A poll that went out or is still queued for the peer counts:
+        # a queued poll keeps delivered False until it lands, but its
+        # close must still be scheduled.  Only a failed send, or one
+        # neither queued nor delivered, has no poll to close.
+        if not result.get("ok", True):
+            continue
+        if result.get("delivered") is False and not result.get("queued"):
             continue
         message_id = result.get("id")
         if not isinstance(message_id, str) or not message_id:
