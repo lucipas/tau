@@ -417,19 +417,6 @@ _DEPOSIT_RETRY_AFTER = 3600.0
 # age is the only evidence available.  The window matches the deposit
 # retry interval.
 _HOLDER_RECORD_TTL = 3600.0
-# How far past this node's retirement stamp a relayed poll's deposit
-# time may read and still be treated as uncertain ordering rather than
-# certainly post-retirement (see TauNode._accept_retired_group_poll):
-# the deposit time and the retirement stamp come from different
-# clocks, and a holder whose clock runs ahead can report a genuinely
-# pre-retirement deposit as just past the stamp.  Five minutes covers
-# pathological-but-plausible clock error — NTP discipline is seconds —
-# and the acceptance rule itself does not move, so the band widens no
-# forgery window beyond the roster-member gate: a poll inside it is
-# accepted on the same proof as one stamped before the retirement,
-# because deferral could never resolve (neither stamp changes on
-# retry) and would strand the genuine poll until the holder expires it.
-_RETIRED_POLL_SKEW_TOLERANCE = 300.0
 _FETCH_BLOB_BUDGET = 40 * 1024
 # A file offer stays valid this long: the sender advertises the
 # Resource right after the offer is accepted, so an offer that is
@@ -3484,15 +3471,25 @@ class TauNode:
         for the retired id is still refused).  The poll is stored
         whole — it is a genuine poll, so its text renders and its
         identity is recorded for its close (see
-        :meth:`_record_group_poll_identity`).  When the deposit time
-        falls inside the clock-skew band just past the retirement
-        stamp, the poll is accepted on the same roster-member proof:
-        deferral cannot resolve — neither stamp changes on retry, so
-        a deferred poll would sit until the holder expires the only
-        copy while its close stays deferred — and the roster check is
-        the real gate (a holder willing to lie about the stamp can
-        already report a pre-retirement one), so the band only bounds
-        how far past the stamp a truthfully reported deposit may read.
+        :meth:`_record_group_poll_identity`).
+
+        The comparison is strict: a deposit time at or after the
+        retirement stamp is refused, even though the two stamps come
+        from different clocks and a holder whose clock runs ahead can
+        report a genuinely pre-retirement deposit as just past the
+        stamp.  That genuine poll is lost — the ordering is
+        undecidable from the evidence available, and the alternatives
+        are worse: deferring it could never resolve (neither stamp
+        changes on retry, so a deferred poll would sit until the
+        holder expires the only copy while its close stays
+        deferred), and accepting inside a tolerance band would admit
+        a poll an honest roster holder stored after the retirement
+        with clocks in sync, re-opening the smuggled-post hole the
+        roster-member gate was added to close.  Fail closed: the
+        strict rule is the terminal position, and the forward-skew
+        loss is accepted because it needs the holder's clock to run
+        ahead by more than the gap between the deposit and the
+        retirement, with NTP discipline at seconds.
 
         Residual assumption, stated plainly: the two clocks are
         different clocks, so a holder whose clock lags this node's by
@@ -3502,10 +3499,7 @@ class TauNode:
         exploit skew that already exists, within the minutes after
         the retirement — where a backdated ``sent_at`` needs no skew
         at all and works forever.  Clock discipline (NTP) is what
-        bounds the window in practice.  The skew band does not widen
-        that window beyond the roster-member gate: a poll inside it is
-        accepted on the same proof as one stamped before the
-        retirement.
+        bounds the window in practice.
         """
         try:
             clean_poll_options(poll_options)
@@ -3544,32 +3538,12 @@ class TauNode:
         ):
             return None
         if float(held_stored_at) >= float(retired_at):
-            # Certainly post-retirement, or uncertain by clock skew?
-            # A remote holder's clock can run ahead of this node's,
-            # so a deposit made just before the retirement can read
-            # just past the stamp.  Inside the skew band the ordering
-            # is genuinely uncertain, but the poll is accepted on the
-            # roster-member proof all the same: deferral cannot
-            # resolve — neither stamp changes on retry, so a deferred
-            # poll would sit until the holder expires the only copy
-            # while its close stays deferred — and the roster check is
-            # the gate that already admits a deposit stamped before
-            # the retirement, so the band only bounds how far past
-            # the stamp a truthfully reported deposit may read.
-            # Beyond the band the deposit is certainly post-retirement
-            # and stays refused.  The band never applies to this
-            # node's own held copies: both stamps are on this node's
-            # clock there, so a later stamp is certainly a later
-            # deposit.
-            own_hash = (self.destination_hexhash or "").lower()
-            if held_by.lower() == own_hash:
-                return None
-            if (
-                float(held_stored_at)
-                >= float(retired_at) + _RETIRED_POLL_SKEW_TOLERANCE
-            ):
-                return None
-            return retired
+            # Fail closed: a deposit time at or after the retirement
+            # stamp is refused outright (see the docstring).  This
+            # covers this node's own held copies too — both stamps
+            # are on this node's clock there, so a later stamp is
+            # certainly a later deposit.
+            return None
         return retired
 
     def _accept_retired_group_poll_close(
@@ -3701,11 +3675,9 @@ class TauNode:
         because its group id is retired, a poll is accepted on its
         own narrow path (see :meth:`_accept_retired_group_poll`)
         only when a relay on the retired roster stored its envelope
-        before this node retired the group.  A deposit time inside
-        the clock-skew band just past the retirement stamp is
-        accepted on the same roster-member proof (see
-        :meth:`_accept_retired_group_poll`): deferral cannot resolve,
-        so the band bounds the stamp rather than deferring it.
+        before this node retired the group — the comparison is
+        strict, a deposit time at or after the retirement stamp is
+        refused (see :meth:`_accept_retired_group_poll`).
         The live path carries no proof, so a live poll leg under a
         retired id is still refused; the poll lands instead through a
         holder copy the author's sweep deposited while the group was
