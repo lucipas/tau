@@ -1129,9 +1129,9 @@ describe("ChatSection ignored groups", () => {
 describe("ChatSection poll votes", () => {
   const GROUP_ID = "g".repeat(32);
 
-  function renderGroupPoll(multiple = false) {
+  function renderGroupPoll(multiple = false, refresh?: () => Promise<Snapshot | null>) {
     window.location.hash = `#chat?group=${GROUP_ID}`;
-    render(
+    return render(
       <TauContext.Provider
         value={fakeTau({
           peers: [makePeer({ destination: PEER_HASH, name: "Alice" })],
@@ -1169,11 +1169,37 @@ describe("ChatSection poll votes", () => {
               ignored: false,
             },
           ],
+          ...(refresh ? { refresh } : {}),
         })}
       >
         <ChatSection />
       </TauContext.Provider>,
     );
+  }
+
+  /** Hold the first POST /api/groups/vote until the test releases it. */
+  function holdFirstVotePost() {
+    const realFetch = global.fetch as unknown as (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response>;
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let votePosts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(typeof input === "string" ? input : (input as Request).url ?? input);
+        if (url.includes("/api/groups/vote") && (init?.method ?? "GET") === "POST") {
+          votePosts += 1;
+          if (votePosts === 1) await firstHeld;
+        }
+        return realFetch(input, init);
+      }),
+    );
+    return { releaseFirst, voteCount: () => votePosts };
   }
 
   it("votes with 1-based option numbers", async () => {
@@ -1206,38 +1232,61 @@ describe("ChatSection poll votes", () => {
     // Hold the first vote's POST: the second click must not reach the
     // server until the first resolves, or the earlier click could be
     // stamped later and win the tally over the newer selection.
-    const realFetch = global.fetch as unknown as (
-      input: string | URL | Request,
-      init?: RequestInit,
-    ) => Promise<Response>;
-    let releaseFirst!: () => void;
-    const firstHeld = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    let votePosts = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-        const url = String(typeof input === "string" ? input : (input as Request).url ?? input);
-        if (url.includes("/api/groups/vote") && (init?.method ?? "GET") === "POST") {
-          votePosts += 1;
-          if (votePosts === 1) await firstHeld;
-        }
-        return realFetch(input, init);
-      }),
-    );
+    const held = holdFirstVotePost();
     fireEvent.click(screen.getByText("Tea"));
     fireEvent.click(screen.getByText("Coffee"));
     // Both clicks happened; only the first vote may have been sent —
     // and it is still held, so no vote reached the server yet.
-    await waitFor(() => expect(votePosts).toBe(1));
+    await waitFor(() => expect(held.voteCount()).toBe(1));
     expect(posted.filter((p) => p.url === "/api/groups/vote")).toHaveLength(0);
-    releaseFirst();
+    held.releaseFirst();
     await waitFor(() =>
       expect(posted.filter((p) => p.url === "/api/groups/vote")).toHaveLength(2),
     );
     const votes = posted.filter((p) => p.url === "/api/groups/vote");
     expect(votes[0].body).toEqual({ group: GROUP_ID, poll: "wire-poll", option: [1] });
     expect(votes[1].body).toEqual({ group: GROUP_ID, poll: "wire-poll", option: [1, 2] });
+  });
+
+  it("a stalled refresh does not block later votes", async () => {
+    // The refresh after the first vote never settles: the second vote
+    // must still reach the server, because votes chain on the vote
+    // request, not on the refresh.
+    renderGroupPoll(true, () => new Promise<Snapshot | null>(() => {}));
+    await waitFor(() => expect(screen.getByText("Tea")).toBeTruthy());
+    fireEvent.click(screen.getByText("Tea"));
+    fireEvent.click(screen.getByText("Coffee"));
+    await waitFor(() =>
+      expect(posted.filter((p) => p.url === "/api/groups/vote")).toHaveLength(2),
+    );
+    const votes = posted.filter((p) => p.url === "/api/groups/vote");
+    expect(votes[0].body).toEqual({ group: GROUP_ID, poll: "wire-poll", option: [1] });
+    expect(votes[1].body).toEqual({ group: GROUP_ID, poll: "wire-poll", option: [1, 2] });
+  });
+
+  it("keeps the vote order across leaving and returning to chat", async () => {
+    const { unmount } = renderGroupPoll(true);
+    await waitFor(() => expect(screen.getByText("Tea")).toBeTruthy());
+    const held = holdFirstVotePost();
+    fireEvent.click(screen.getByText("Tea"));
+    await waitFor(() => expect(held.voteCount()).toBe(1));
+    // Leave Chat while the first vote is still in flight, then come
+    // back and vote again: the newer vote must still wait for the old
+    // one instead of racing ahead of it.
+    unmount();
+    renderGroupPoll(true);
+    await waitFor(() => expect(screen.getByText("Tea")).toBeTruthy());
+    fireEvent.click(screen.getByText("Coffee"));
+    expect(posted.filter((p) => p.url === "/api/groups/vote")).toHaveLength(0);
+    held.releaseFirst();
+    await waitFor(() =>
+      expect(posted.filter((p) => p.url === "/api/groups/vote")).toHaveLength(2),
+    );
+    const votes = posted.filter((p) => p.url === "/api/groups/vote");
+    expect(votes[0].body).toEqual({ group: GROUP_ID, poll: "wire-poll", option: [1] });
+    // The remounted bubble never saw the pending Tea vote, so Coffee
+    // alone is the newer selection — what matters here is that it
+    // reached the server after the Tea vote, not before it.
+    expect(votes[1].body).toEqual({ group: GROUP_ID, poll: "wire-poll", option: [2] });
   });
 });
