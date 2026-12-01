@@ -302,6 +302,11 @@ def _valid_record(raw: Any) -> Optional[Dict[str, Any]]:
             poll_options = poll_vote = poll_unvote = poll_close = None
         if poll_options is not None:
             record["poll_options"] = poll_options
+            if raw.get("poll_multiple") is True:
+                # A multiple-choice poll rides with its options; the
+                # tally reads it off the stored record, so the flag
+                # must survive the same cleaning as the options.
+                record["poll_multiple"] = True
         if poll_vote is not None:
             record["poll_vote"] = poll_vote
         if poll_unvote is not None:

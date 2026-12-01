@@ -203,6 +203,7 @@ def build_bundle(
                 kind=getattr(entry, "kind", None) if group is None else None,
                 edited_at=entry.edited_at,
                 poll_options=entry.poll_options,
+                poll_multiple=entry.poll_multiple,
                 poll_vote=entry.poll_vote,
                 poll_unvote=entry.poll_unvote,
                 poll_close=entry.poll_close,

@@ -2831,6 +2831,8 @@ class TauNode:
                     record["beacon"] = message["beacon"]
                 if message.get("poll_options") is not None:
                     record["poll_options"] = message["poll_options"]
+                if message.get("poll_multiple") is True:
+                    record["poll_multiple"] = True
                 if message.get("poll_vote") is not None:
                     record["poll_vote"] = message["poll_vote"]
                 if message.get("poll_unvote") is not None:
@@ -4408,6 +4410,8 @@ class TauNode:
                 record["beacon"] = message["beacon"]
             if message.get("poll_options") is not None:
                 record["poll_options"] = message["poll_options"]
+            if message.get("poll_multiple") is True:
+                record["poll_multiple"] = True
             if message.get("poll_vote") is not None:
                 record["poll_vote"] = message["poll_vote"]
             if message.get("poll_unvote") is not None:
@@ -9269,6 +9273,7 @@ class TauNode:
                 beacon=fresh.beacon,
                 kind=getattr(fresh, "kind", None),
                 poll_options=fresh.poll_options,
+                poll_multiple=fresh.poll_multiple,
                 poll_vote=fresh.poll_vote,
                 poll_unvote=fresh.poll_unvote,
                 poll_close=fresh.poll_close,
@@ -9936,6 +9941,7 @@ class TauNode:
                 reaction=sealed_reaction,
                 retract=sealed_retract,
                 poll_options=fresh.poll_options,
+                poll_multiple=fresh.poll_multiple,
                 poll_vote=fresh.poll_vote,
                 poll_unvote=fresh.poll_unvote,
                 poll_close=fresh.poll_close,
@@ -11523,6 +11529,8 @@ class TauNode:
             record["beacon"] = message["beacon"]
         if message.get("poll_options") is not None:
             record["poll_options"] = message["poll_options"]
+        if message.get("poll_multiple") is True:
+            record["poll_multiple"] = True
         if message.get("poll_vote") is not None:
             record["poll_vote"] = message["poll_vote"]
         if message.get("poll_unvote") is not None:
@@ -12026,6 +12034,7 @@ class TauNode:
         beacon: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
         poll_options: Optional[List[str]] = None,
+        poll_multiple: Optional[bool] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
         poll_unvote: Optional[Dict[str, Any]] = None,
@@ -12052,7 +12061,10 @@ class TauNode:
         ``poll_options`` makes this send a poll, exactly like a group
         poll: the text is the question and the options ride alongside
         it (validated with the Tan poll rules — 2-8 distinct, short,
-        normalised choices).  ``poll_vote`` casts a vote for one option
+        normalised choices).  ``poll_multiple`` marks that poll
+        multiple-choice: voters may pick several options (see
+        :func:`tau.group_polls._poll_tally`); it only rides with
+        ``poll_options``.  ``poll_vote`` casts a vote for one option
         of the poll its target names, ``poll_close`` closes that
         poll, and ``poll_unvote`` withdraws a vote on it; all three
         ride the same way, through queueing and the queued
@@ -12117,6 +12129,11 @@ class TauNode:
                 cleaned_options = clean_poll_options(poll_options)
             except PostError as exc:
                 raise NodeError(str(exc)) from exc
+        if poll_multiple and poll_options is None:
+            raise NodeError(
+                "poll_multiple needs poll_options: only a poll can be "
+                "multiple-choice"
+            )
         cleaned_vote: Optional[Dict[str, Any]] = None
         if poll_vote is not None:
             try:
@@ -12146,6 +12163,8 @@ class TauNode:
         poll_record: Dict[str, Any] = {}
         if cleaned_options is not None:
             poll_record["poll_options"] = cleaned_options
+        if cleaned_options is not None and poll_multiple:
+            poll_record["poll_multiple"] = True
         if cleaned_vote is not None:
             poll_record["poll_vote"] = cleaned_vote
         if cleaned_close is not None:
@@ -12220,6 +12239,7 @@ class TauNode:
             contact=cleaned_contact,
             beacon=cleaned_beacon,
             poll_options=cleaned_options,
+            poll_multiple=poll_multiple,
             poll_vote=cleaned_vote,
             poll_close=cleaned_close,
             poll_unvote=cleaned_unvote,
@@ -12260,6 +12280,7 @@ class TauNode:
                         send_after=send_after,
                         sent_at=wire_sent_at,
                         poll_options=cleaned_options,
+                        poll_multiple=poll_multiple,
                         poll_vote=cleaned_vote,
                         poll_close=cleaned_close,
                         poll_unvote=cleaned_unvote,
@@ -12436,6 +12457,7 @@ class TauNode:
                 kind=clean_kind,
                 sent_at=wire_sent_at,
                 poll_options=cleaned_options,
+                poll_multiple=poll_multiple,
                 poll_vote=cleaned_vote,
                 poll_close=cleaned_close,
                 poll_unvote=cleaned_unvote,

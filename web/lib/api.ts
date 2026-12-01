@@ -521,10 +521,11 @@ export interface GroupPollActionResult {
   response: Record<string, unknown>;
 }
 
+/** Vote on a group poll: one option, or the full set on a multiple-choice poll (an empty set withdraws the vote). */
 export async function voteGroupPoll(
   group: string,
   poll: string,
-  option: number | string,
+  option: number | string | (number | string)[],
 ): Promise<GroupPollActionResult> {
   return post("/api/groups/vote", { group, poll, option });
 }
@@ -536,10 +537,11 @@ export async function closeGroupPoll(group: string, poll: string): Promise<Group
 /** Voting/closing a DM poll returns the sent vote/close + node response. */
 export type DmPollActionResult = GroupPollActionResult;
 
+/** Vote on a DM poll: one option, or the full set on a multiple-choice poll (an empty set withdraws the vote). */
 export async function voteDmPoll(
   peer: string,
   poll: string,
-  option: number | string,
+  option: number | string | (number | string)[],
 ): Promise<DmPollActionResult> {
   return post("/api/dm/vote", { to: peer, poll, option });
 }
@@ -604,6 +606,8 @@ export interface SendMessageOptions {
   sendIn?: number;
   /** Post `text` as a poll question with these options. */
   pollOptions?: string[];
+  /** Let voters pick several options (DM and group polls). */
+  pollMultiple?: boolean;
   /** Pin a place on the message: latitude -90..90, longitude -180..180. */
   location?: { lat: number; lon: number; name?: string };
   /** Share a peer's contact card: their name and destination hash. */
@@ -659,6 +663,7 @@ export async function sendMessage(
   if (opts.expiresIn !== undefined) body.expires_in = opts.expiresIn;
   if (opts.sendIn !== undefined) body.send_in = opts.sendIn;
   if (opts.pollOptions) body.poll_options = opts.pollOptions;
+  if (opts.pollMultiple) body.poll_multiple = true;
   if (opts.location) body.location = opts.location;
   if (opts.contact) body.contact = opts.contact;
   if (opts.timeout !== undefined) body.timeout = opts.timeout;

@@ -5,7 +5,7 @@
 
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fileUrl } from "@/lib/api";
 import { formatBytes, formatCountdown, formatExpiry, formatTime } from "@/lib/format";
 import { useNow } from "@/lib/use-now";
@@ -36,7 +36,7 @@ export interface MessageBubbleProps {
   onForward?: (message: ChatMessage, target: string) => void;
   /** Snooze a received message: re-ping about it after this many seconds. */
   onSnooze?: (message: ChatMessage, inSeconds: number) => void;
-  onVotePoll?: (message: ChatMessage, option: number) => void;
+  onVotePoll?: (message: ChatMessage, option: number | number[]) => Promise<boolean> | void;
   onClosePoll?: (message: ChatMessage) => void;
   /** Add the peer from a received contact card to the registry. */
   onAddPeer?: (message: ChatMessage) => Promise<void> | void;
@@ -101,6 +101,27 @@ export default function MessageBubble({
   const pollOptions = message.poll_options ?? message.poll?.options ?? null;
   const pollClosed = message.poll?.closed ?? false;
   const myVote = message.poll?.my_vote ?? null;
+  // A multiple-choice poll reports the standing vote as a list; a
+  // single-choice one as an index. Normalise to a set either way.
+  const multiple = message.poll?.multiple ?? message.poll_multiple ?? false;
+  const myVoteSet = new Set<number>(
+    Array.isArray(myVote) ? myVote : myVote === null ? [] : [myVote],
+  );
+  // Selections made while a vote request is still in flight. Each click
+  // builds on the pending set (not the last server snapshot), so two quick
+  // toggles accumulate instead of overwriting each other. The pending set
+  // is dropped once a refreshed snapshot matches it.
+  const [pendingVote, setPendingVote] = useState<number[] | null>(null);
+  const pendingVoteRef = useRef<number[] | null>(null);
+  const serverVoteKey = [...myVoteSet].sort((a, b) => a - b).join(",");
+  useEffect(() => {
+    const pending = pendingVoteRef.current;
+    if (pending && pending.join(",") === serverVoteKey) {
+      pendingVoteRef.current = null;
+      setPendingVote(null);
+    }
+  }, [serverVoteKey]);
+  const displayedVoteSet = pendingVote ? new Set<number>(pendingVote) : myVoteSet;
 
   const statusLabel =
     message.status === "read"
@@ -224,15 +245,52 @@ export default function MessageBubble({
                 const count = message.poll?.counts?.[i] ?? 0;
                 const total = message.poll?.total ?? 0;
                 const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+                const selected = displayedVoteSet.has(i);
                 return (
                   <button
                     key={i}
                     type="button"
                     disabled={pollClosed || !onVotePoll}
-                    onClick={() => onVotePoll?.(message, i)}
-                    title={pollClosed ? "Poll closed" : `Vote for ${option}`}
+                    onClick={() => {
+                      if (!onVotePoll) return;
+                      if (!multiple) return onVotePoll(message, i);
+                      // Toggle this option in the standing set: the
+                      // set replaces the vote, and an empty set
+                      // withdraws it. The base is the pending set when
+                      // one exists, so quick clicks accumulate.
+                      const base = pendingVoteRef.current ?? [...myVoteSet];
+                      const next = new Set(base);
+                      if (next.has(i)) next.delete(i);
+                      else next.add(i);
+                      const sorted = [...next].sort((a, b) => a - b);
+                      pendingVoteRef.current = sorted;
+                      setPendingVote(sorted);
+                      const result = onVotePoll(message, sorted);
+                      if (result && typeof result.then === "function") {
+                        // A failed vote was never accepted: drop it
+                        // from the pending selection so the next click
+                        // builds on the server snapshot. Guard against
+                        // newer clicks — if the pending set moved on,
+                        // the failure belongs to an older selection.
+                        void result.then((ok) => {
+                          if (ok === false && pendingVoteRef.current === sorted) {
+                            pendingVoteRef.current = null;
+                            setPendingVote(null);
+                          }
+                        });
+                      }
+                    }}
+                    title={
+                      pollClosed
+                        ? "Poll closed"
+                        : multiple
+                          ? selected
+                            ? `Remove ${option} from your vote`
+                            : `Add ${option} to your vote`
+                          : `Vote for ${option}`
+                    }
                     className={`relative overflow-hidden rounded-lg border px-2 py-1.5 text-left text-sm ${
-                      myVote === i
+                      selected
                         ? "border-cyan-400 bg-cyan-500/20 font-semibold"
                         : "border-zinc-600 bg-zinc-900/60 hover:border-zinc-400"
                     }`}
@@ -250,6 +308,7 @@ export default function MessageBubble({
               <span className="text-xs text-zinc-400">
                 {message.poll?.total ?? 0} vote{(message.poll?.total ?? 0) === 1 ? "" : "s"}
                 {pollClosed ? " · closed" : ""}
+                {multiple ? " · multiple choice" : ""}
                 {own && !pollClosed && onClosePoll && (
                   <button type="button" onClick={() => onClosePoll(message)} className="ml-2 underline hover:text-zinc-200">
                     Close poll

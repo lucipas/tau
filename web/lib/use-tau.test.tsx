@@ -259,6 +259,71 @@ describe("useTau live socket", () => {
     expect(result.current.groups[0].ignored).toBe(true);
   });
 
+  it("a slow refresh resolving after a newer one cannot overwrite its snapshot", async () => {
+    // A vote refresh that times out of the queue still lands later: it
+    // must not replace the newer snapshot a subsequent refresh applied,
+    // and it hands back the applied snapshot instead of null.
+    const calls: Array<(value: Response) => void> = [];
+    fetchImpl = () =>
+      new Promise<Response>((resolve) => {
+        calls.push(resolve);
+      });
+    const older = makeSnapshot({ messages: [makeMessage({ id: 1, text: "older" })] });
+    const newer = makeSnapshot({ messages: [makeMessage({ id: 2, text: "newer" })] });
+    const { result } = renderHook(() => useTau());
+    const ws = FakeWebSocket.instances[0];
+    await act(async () => {
+      ws.open();
+      ws.receive({ type: "snapshot", snapshot: makeSnapshot() });
+    });
+    await waitFor(() => expect(result.current.messages).toHaveLength(1));
+    // The mount refresh is in flight (calls[0]); start two more.
+    let first: Promise<Snapshot | null>;
+    let second: Promise<Snapshot | null>;
+    act(() => {
+      first = result.current.refresh();
+    });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    act(() => {
+      second = result.current.refresh();
+    });
+    await waitFor(() => expect(calls).toHaveLength(3));
+    // The newest refresh resolves first with the newer snapshot.
+    let secondSnap!: Snapshot | null;
+    await act(async () => {
+      calls[2]({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(newer),
+      } as Response);
+      secondSnap = await second;
+    });
+    expect(secondSnap?.messages[0].text).toBe("newer");
+    expect(result.current.messages[0].text).toBe("newer");
+    // The slower first refresh now resolves with the older snapshot: it
+    // must not overwrite the newer one, and hands back the applied one.
+    let firstSnap!: Snapshot | null;
+    await act(async () => {
+      calls[1]({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(older),
+      } as Response);
+      firstSnap = await first;
+    });
+    expect(firstSnap?.messages[0].text).toBe("newer");
+    expect(result.current.messages[0].text).toBe("newer");
+    // The mount refresh is stale too: its late resolution changes nothing.
+    await act(async () => {
+      calls[0]({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(makeSnapshot()),
+      } as Response);
+    });
+    expect(result.current.messages[0].text).toBe("newer");
+  });
+
   it("falls back to REST when WebSocket is unavailable", async () => {
     vi.unstubAllGlobals();
     vi.stubGlobal(
