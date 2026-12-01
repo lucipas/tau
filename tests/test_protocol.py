@@ -1204,6 +1204,12 @@ def test_group_poll_unvote_operation_id_roundtrip():
     assert clean_group_poll_unvote_op("zz") is None
     assert clean_group_poll_unvote_op(None) is None
     assert clean_group_poll_unvote_op(42) is None
+    # bytes.fromhex skips ASCII whitespace, so a 32-character string
+    # of 30 hex digits plus two spaces must not pass: the id is
+    # exactly 32 hex characters as documented.
+    assert clean_group_poll_unvote_op("ab" * 15 + "  ") is None
+    assert clean_group_poll_unvote_op("ab" * 15 + "\n\t") is None
+    assert clean_group_poll_unvote_op(" " + "ab" * 15 + " ") is None
     with pytest.raises(ProtocolError):
         clean_group_poll_unvote({"author": "zz", "sent_at": 1.0})
     with pytest.raises(ProtocolError):
