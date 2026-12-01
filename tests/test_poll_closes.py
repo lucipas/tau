@@ -11,6 +11,7 @@ from tau.poll_closes import (
     CLOSE_PASS_BUDGET_SECONDS,
     MAX_POLL_CLOSE_AFTER,
     PollClosesError,
+    _clean_target,
     close_due_polls,
     drop_poll_close,
     due_poll_closes,
@@ -50,6 +51,28 @@ def test_schedule_refuses_a_bad_target_or_time(tmp_path):
         schedule_poll_close(path, "not-a-hash", 5000.0, now=1000.0)
     with pytest.raises(PollClosesError, match="not a close time"):
         schedule_poll_close(path, _hash("a"), -5.0, now=1000.0)
+
+
+def test_clean_target_rejects_whitespace_padded_hash():
+    # bytes.fromhex skips ASCII whitespace, so a 64-character string
+    # of 62 hex digits plus two spaces used to pass validation and be
+    # stored with the spaces still in it — a target that could never
+    # match the canonical hash it names.
+    with pytest.raises(PollClosesError):
+        _clean_target("a" * 62 + "  ")
+    with pytest.raises(PollClosesError):
+        _clean_target("  " + "a" * 62)
+    with pytest.raises(PollClosesError):
+        _clean_target("a" * 31 + "\t\t" + "a" * 31)
+    with pytest.raises(PollClosesError):
+        _clean_target("g" * 64)
+    assert _clean_target("A" * 64) == "a" * 64
+
+
+def test_schedule_refuses_a_whitespace_padded_target(tmp_path):
+    path = tmp_path / "poll-closes.json"
+    with pytest.raises(PollClosesError):
+        schedule_poll_close(path, "a" * 62 + "  ", 5000.0, now=1000.0)
     assert load_poll_closes(path) == {}
 
 
