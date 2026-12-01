@@ -230,6 +230,17 @@ def test_tally_multiple_poll_falls_back_to_single_option():
     assert tally["voters"][0]["options"] == [1]
 
 
+def test_tally_multiple_poll_rejects_malformed_option_set():
+    # A stored vote whose options set carries an out-of-range member
+    # counts only its single option, not the surviving subset: the
+    # whole set is unusable, so it falls back to `option`.
+    poll = _poll(poll_multiple=True)
+    messages = [poll, _vote(poll, BOB, 0, 1001.0, 2, options=[0, 1, 99])]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [1, 0]
+    assert tally["voters"][0]["options"] == [0]
+
+
 def test_tally_single_poll_ignores_options_set():
     poll = _poll()
     messages = [poll, _vote(poll, BOB, 0, 1001.0, 2, options=[0, 1])]

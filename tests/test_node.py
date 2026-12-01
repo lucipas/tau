@@ -4044,6 +4044,43 @@ def test_send_group_edit_keeps_poll_options_on_scheduled_requeue(tmp_path, monke
     assert all(leg.poll_options == ["Saturday", "Sunday"] for leg in legs)
 
 
+def test_send_group_edit_keeps_poll_multiple_on_scheduled_requeue(
+    tmp_path, monkeypatch
+):
+    node, group, alice, bob = _group_reaction_node(tmp_path)
+    send_after = time.time() + 3600.0
+    response = node.send_group_message(
+        "crew",
+        "which day?",
+        poll_options=["Saturday", "Sunday"],
+        poll_multiple=True,
+        send_after=send_after,
+    )
+    assert all(result.get("queued") for result in response["results"])
+    sent_at = response["sent_at"]
+    record = node.inbox.list_messages(direction="out")[0]
+
+    monkeypatch.setattr(
+        node,
+        "_request",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("no live edit may go out for a scheduled leg")
+        ),
+    )
+    edit = node.send_group_edit(
+        "crew", record["id"], "which weekend?", target_sent_at=sent_at
+    )
+
+    assert edit["ok"] is True
+    legs = node.mailbox.outbox_list()
+    assert len(legs) == 2
+    assert all(leg.text == "which weekend?" for leg in legs)
+    # The re-queued legs keep the multiple-choice flag, so the edited
+    # poll still takes several options instead of silently becoming
+    # single-choice.
+    assert all(leg.poll_multiple is True for leg in legs)
+
+
 def test_send_group_edit_keeps_poll_unvote_on_scheduled_requeue(
     tmp_path, monkeypatch
 ):
@@ -7656,6 +7693,34 @@ def test_deliver_collected_holds_mailbox_transaction(tmp_path):
         pass
     stored = json.loads((tmp_path / "inbox.json").read_text(encoding="utf-8"))
     assert any(entry["id"] == "relayed-1" for entry in stored["messages"])
+
+
+def test_deliver_collected_keeps_poll_multiple_on_group_poll(tmp_path):
+    # A multiple-choice poll delivered through a holder must keep its
+    # flag on the stored record, like a live delivery does — otherwise
+    # the relayed copy reads as single-choice and its multi-option
+    # votes tally only the first choice.
+    node, group, alice, bob = _group_reaction_node(tmp_path)
+    message = {
+        "id": "relayed-poll-1",
+        "from": alice.hexhash,
+        "from_name": "alice",
+        "text": "which day?",
+        "sent_at": 1000.0,
+        "group": {
+            "id": group["id"],
+            "name": group["name"],
+            "creator": group["creator"],
+            "members": list(group["members"]),
+        },
+        "poll_options": ["Saturday", "Sunday"],
+        "poll_multiple": True,
+    }
+    assert node._deliver_collected(message) is True
+    stored = node.inbox.resolve("relayed-poll-1")
+    assert stored is not None
+    assert stored.get("poll_options") == ["Saturday", "Sunday"]
+    assert stored.get("poll_multiple") is True
 
 
 def test_send_message_records_sent_message_for_quote_lookup(

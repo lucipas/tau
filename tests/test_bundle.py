@@ -343,6 +343,53 @@ def test_bundle_export_queued_group_leg_keeps_shared_send_time(tmp_path):
     assert message["group"]["id"] == group
 
 
+def test_bundle_export_queued_group_poll_keeps_poll_multiple(tmp_path):
+    # A queued multiple-choice group poll exported to a bundle must
+    # seal with its flag, so the copy a holder serves still takes
+    # several options instead of silently becoming single-choice.
+    sender, recipient, _ = _identities()
+    members = [
+        destination_hash(sender).hex(),
+        destination_hash(recipient).hex(),
+    ]
+    group = derive_group_id(destination_hash(sender).hex(), "crew", members)
+    mailbox = Mailbox(tmp_path / "mailbox.json")
+    mailbox.enqueue(
+        to=destination_hash(recipient),
+        text="which day?",
+        message_id="leg-poll",
+        group={
+            "id": group,
+            "name": "crew",
+            "creator": destination_hash(sender).hex(),
+            "members": members,
+        },
+        sent_at=100.0,
+        poll_options=["Saturday", "Sunday"],
+        poll_multiple=True,
+        now=2000.0,
+    )
+    document, summary = build_bundle(
+        identity=sender,
+        sender_name="alice",
+        mailbox=mailbox,
+        registry=_registry_with(recipient),
+        now=2000.0,
+    )
+    assert summary["mail"] == 1
+    parsed = parse_bundle(serialize_bundle(document))
+    receiver_box = Mailbox(tmp_path / "receiver.json")
+    result = apply_bundle(
+        mailbox=receiver_box, tan_conn=None, document=parsed, now=2000.0
+    )
+    assert result["imported"] == 1
+    held = receiver_box.held_list()
+    assert len(held) == 1
+    message = open_message(recipient, held[0].blob)
+    assert message["poll_options"] == ["Saturday", "Sunday"]
+    assert message["poll_multiple"] is True
+
+
 def test_bundle_tan_roundtrip(tmp_path):
     sender, _, _ = _identities()
     sender_conn = init_db(tmp_path / "sender.sqlite3")

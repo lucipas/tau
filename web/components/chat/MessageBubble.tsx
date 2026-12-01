@@ -433,15 +433,3 @@ export default function MessageBubble({
     </div>
   );
 }
-tForwardOpen(false); }}
-              data-forward-target={forwardTarget}
-              className="rounded-full bg-cyan-500 px-3 py-1 text-xs font-bold text-zinc-950 disabled:opacity-40"
-            >
-              Forward
-            </button>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}

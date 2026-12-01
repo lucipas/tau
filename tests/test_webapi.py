@@ -20088,6 +20088,24 @@ def test_group_send_with_poll_options_posts_poll(bridge, node):
     assert node.last_group_poll_close is None
 
 
+def test_group_send_rejects_non_boolean_poll_multiple(bridge, node):
+    # A JSON string is truthy, so passing it through would create a
+    # multiple-choice poll from `"poll_multiple": "false"`.
+    status, _, payload = _json(
+        bridge,
+        "/api/messages",
+        method="POST",
+        body={
+            "group": "crew",
+            "text": "Tea or coffee?",
+            "poll_options": ["Tea", "Coffee"],
+            "poll_multiple": "false",
+        },
+    )
+    assert status == 400
+    assert "must be a boolean" in payload["error"]["message"]
+
+
 def test_group_poll_vote_endpoint_votes_by_number_and_text(bridge, node):
     group_id = _seed_group_poll(node, bridge)
     status, _, payload = _json(

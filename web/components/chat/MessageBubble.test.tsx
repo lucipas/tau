@@ -174,11 +174,50 @@ describe("MessageBubble", () => {
       />,
     );
     expect(screen.getByText(/multiple choice/)).toBeTruthy();
-    // Adding Sunday sends the full set; removing Saturday sends the rest.
+    // Adding Sunday sends the full set; removing Saturday sends the
+    // rest — the Sunday just added, not an empty withdrawal.
     fireEvent.click(screen.getByText("Sunday"));
     expect(onVotePoll).toHaveBeenCalledWith(expect.objectContaining({ id: 11 }), [0, 1]);
     fireEvent.click(screen.getByText("Saturday"));
-    expect(onVotePoll).toHaveBeenCalledWith(expect.objectContaining({ id: 11 }), []);
+    expect(onVotePoll).toHaveBeenCalledWith(expect.objectContaining({ id: 11 }), [1]);
+  });
+
+  it("keeps rapid multiple-choice toggles in one pending set", () => {
+    const onVotePoll = vi.fn();
+    const { rerender } = render(
+      <MessageBubble
+        message={makeMessage({
+          id: 12,
+          text: "Which days?",
+          poll_options: ["Saturday", "Sunday", "Monday"],
+          poll: { options: ["Saturday", "Sunday", "Monday"], counts: [1, 0, 0], total: 1, closed: false, multiple: true, voters: [], my_vote: [0] },
+        })}
+        onVotePoll={onVotePoll}
+        now={1700000060}
+      />,
+    );
+    // Two clicks before any snapshot refresh: the second builds on
+    // the pending set from the first instead of the stale server vote.
+    fireEvent.click(screen.getByText("Sunday"));
+    expect(onVotePoll).toHaveBeenLastCalledWith(expect.objectContaining({ id: 12 }), [0, 1]);
+    fireEvent.click(screen.getByText("Monday"));
+    expect(onVotePoll).toHaveBeenLastCalledWith(expect.objectContaining({ id: 12 }), [0, 1, 2]);
+    // Once the refreshed tally catches up, the pending set clears
+    // and later clicks build on the server snapshot again.
+    rerender(
+      <MessageBubble
+        message={makeMessage({
+          id: 12,
+          text: "Which days?",
+          poll_options: ["Saturday", "Sunday", "Monday"],
+          poll: { options: ["Saturday", "Sunday", "Monday"], counts: [1, 1, 1], total: 1, closed: false, multiple: true, voters: [], my_vote: [0, 1, 2] },
+        })}
+        onVotePoll={onVotePoll}
+        now={1700000060}
+      />,
+    );
+    fireEvent.click(screen.getByText("Monday"));
+    expect(onVotePoll).toHaveBeenLastCalledWith(expect.objectContaining({ id: 12 }), [0, 1]);
   });
 
   it("renders a location pin with an open-in-maps link", () => {
