@@ -391,6 +391,38 @@ def test_registry_records_issued_and_redeemed(tmp_path):
     assert len(reloaded.issued_offers(now=1100.0)) == 1
 
 
+def test_registry_loads_legacy_whitespace_token(tmp_path):
+    # A registry written before _clean_hex went strict may hold a
+    # token the old validator accepted (30 hex digits plus two
+    # spaces, e.g. from a re-signed bundle). Loading must preserve
+    # the record as-is instead of making the registry unloadable —
+    # the strict check guards new input only.
+    path = tmp_path / "devices.json"
+    path.write_text(
+        json.dumps(
+            {
+                "issued": [],
+                "redeemed": [
+                    {
+                        "token": "ab" * 15 + "  ",
+                        "primary": "b" * 32,
+                        "redeemed_at": 1200.0,
+                        "expires_at": 4600.0,
+                    }
+                ],
+                "paired_from": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry = DeviceRegistry(path)
+    entry = registry.redeemed_entry("ab" * 15 + "  ")
+    assert entry is not None and entry["token"] == "ab" * 15 + "  "
+    # ...while a fresh write of the same value is still refused.
+    with pytest.raises(DevicesError):
+        registry.record_redeemed("ab" * 15 + "  ", "b" * 32, 4600.0)
+
+
 def test_registry_prunes_only_expired_redeemed(tmp_path):
     # 105 distinct bundles redeemed inside one validity window: the
     # first must still be recorded — capping the list would let it
