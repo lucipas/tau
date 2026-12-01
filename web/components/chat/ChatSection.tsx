@@ -835,12 +835,18 @@ export default function ChatSection() {
         }
         setError(null);
         return request.then(
-          () => {
-            // Refresh the thread, but do not let a stalled refresh
-            // hold the per-poll queue: the refresh has no timeout of
-            // its own, so the next vote chains on this request, not
-            // on the refresh.
-            void tau.refresh().catch(() => undefined);
+          async () => {
+            // Refresh the thread before the next vote in this poll's
+            // queue starts, so refreshes land in vote order and an
+            // older snapshot cannot replace the newest selection. A
+            // stalled refresh must not hold the queue, so the wait is
+            // bounded.
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const timeout = new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 5000);
+            });
+            await Promise.race([tau.refresh().catch(() => undefined), timeout]);
+            clearTimeout(timer);
             return true;
           },
           (err) => {
