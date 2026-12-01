@@ -38,6 +38,7 @@ export interface ThreadViewProps {
   /** Voting/closing a poll; undefined disables voting in the bubble. */
   onVotePoll?: (message: ChatMessage, option: number) => void;
   onClosePoll?: (message: ChatMessage) => void;
+  onUnvotePoll?: (message: ChatMessage) => void;
   /** Add the peer from a received contact card to the registry. */
   onAddPeer?: (message: ChatMessage) => Promise<void> | void;
   /** Known peers for the composer's contact picker. */
@@ -71,6 +72,7 @@ export default function ThreadView({
   onSnooze,
   onVotePoll,
   onClosePoll,
+  onUnvotePoll,
   onAddPeer,
   contactPeers,
   onSend,
@@ -161,6 +163,7 @@ export default function ThreadView({
               onSnooze={onSnooze}
               onVotePoll={onVotePoll}
               onClosePoll={onClosePoll}
+              onUnvotePoll={onUnvotePoll}
               onAddPeer={onAddPeer}
             />
           ))

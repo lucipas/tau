@@ -38,6 +38,7 @@ export interface MessageBubbleProps {
   onSnooze?: (message: ChatMessage, inSeconds: number) => void;
   onVotePoll?: (message: ChatMessage, option: number) => void;
   onClosePoll?: (message: ChatMessage) => void;
+  onUnvotePoll?: (message: ChatMessage) => void;
   /** Add the peer from a received contact card to the registry. */
   onAddPeer?: (message: ChatMessage) => Promise<void> | void;
 }
@@ -84,6 +85,7 @@ export default function MessageBubble({
   onSnooze,
   onVotePoll,
   onClosePoll,
+  onUnvotePoll,
   onAddPeer,
 }: MessageBubbleProps) {
   const liveNow = useNow(1000);
@@ -250,6 +252,11 @@ export default function MessageBubble({
               <span className="text-xs text-zinc-400">
                 {message.poll?.total ?? 0} vote{(message.poll?.total ?? 0) === 1 ? "" : "s"}
                 {pollClosed ? " · closed" : ""}
+                {myVote !== null && !pollClosed && onUnvotePoll && (
+                  <button type="button" onClick={() => onUnvotePoll(message)} className="ml-2 underline hover:text-zinc-200">
+                    Withdraw vote
+                  </button>
+                )}
                 {own && !pollClosed && onClosePoll && (
                   <button type="button" onClick={() => onClosePoll(message)} className="ml-2 underline hover:text-zinc-200">
                     Close poll

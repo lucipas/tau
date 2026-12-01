@@ -33,6 +33,8 @@ import {
   sendGroupFile,
   sendMessage,
   unpinMessage,
+  unvoteDmPoll,
+  unvoteGroupPoll,
   voteDmPoll,
   voteGroupPoll,
   type SendMessageOptions,
@@ -835,6 +837,20 @@ export default function ChatSection() {
     [selected],
   );
 
+  const handleUnvotePoll = useCallback(
+    (message: ChatMessage) => {
+      if (!selected) return;
+      const pollId = message.wire_id ?? String(message.id);
+      void run("Withdraw vote failed", () =>
+        selected.kind === "group"
+          ? unvoteGroupPoll(selected.key, pollId)
+          : unvoteDmPoll(selected.key, pollId),
+      );
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selected],
+  );
+
   const handleAddPeer = useCallback(
     async (message: ChatMessage) => {
       if (!message.contact) return;
@@ -1074,6 +1090,7 @@ export default function ChatSection() {
                 onSnooze={handleSnooze}
                 onVotePoll={handleVotePoll}
                 onClosePoll={handleClosePoll}
+                onUnvotePoll={handleUnvotePoll}
                 onAddPeer={handleAddPeer}
                 contactPeers={tau.peers.map((p) => ({ key: p.destination, name: p.name }))}
                 onSend={handleSend}
