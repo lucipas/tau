@@ -93,6 +93,31 @@ def _clean_hex(value: Any, field: str) -> str:
     if not isinstance(value, str) or len(value) != 32:
         raise DevicesError(f"pairing bundle has an invalid {field}")
     lowered = value.lower()
+    # bytes.fromhex skips ASCII whitespace, so a 32-character string
+    # of 30 hex digits plus two spaces would pass it and be stored
+    # with the spaces still in it — a token that could never match
+    # the canonical form it names. Check the characters explicitly,
+    # so the value is exactly 32 hex characters as documented (see
+    # clean_group_poll_unvote_op in protocol.py, which guards the
+    # same hole for unvote operation ids).
+    if any(c not in "0123456789abcdef" for c in lowered):
+        raise DevicesError(f"pairing bundle has an invalid {field}")
+    return lowered
+
+
+def _clean_hex_legacy(value: Any, field: str) -> str:
+    """Accept exactly what the pre-strict ``_clean_hex`` accepted.
+
+    Historical registry records may hold tokens the old validator
+    accepted (a 32-character value whose non-whitespace characters
+    are hex); loading must preserve them as-is, so an upgrade never
+    makes an existing ``devices.json`` unloadable. New records go
+    through the strict :func:`_clean_hex` at write time and can never
+    contain whitespace, so this is a load-only compatibility path.
+    """
+    if not isinstance(value, str) or len(value) != 32:
+        raise DevicesError(f"pairing bundle has an invalid {field}")
+    lowered = value.lower()
     try:
         bytes.fromhex(lowered)
     except ValueError:
@@ -439,7 +464,7 @@ class DeviceRegistry:
                 raise DevicesError("device registry issued offer must be an object")
             cleaned.append(
                 {
-                    "token": _clean_hex(entry.get("token"), "token"),
+                    "token": _clean_hex_legacy(entry.get("token"), "token"),
                     "created_at": _clean_time(entry.get("created_at"), "created_at"),
                     "expires_at": _clean_time(entry.get("expires_at"), "expires_at"),
                     # Offers recorded before owners were tracked have no
@@ -447,7 +472,7 @@ class DeviceRegistry:
                     "owner": (
                         None
                         if entry.get("owner") is None
-                        else _clean_hex(entry.get("owner"), "owner")
+                        else _clean_hex_legacy(entry.get("owner"), "owner")
                     ),
                 }
             )
@@ -465,8 +490,8 @@ class DeviceRegistry:
                 raise DevicesError("device registry redeemed token must be an object")
             cleaned.append(
                 {
-                    "token": _clean_hex(entry.get("token"), "token"),
-                    "primary": _clean_hex(entry.get("primary"), "primary"),
+                    "token": _clean_hex_legacy(entry.get("token"), "token"),
+                    "primary": _clean_hex_legacy(entry.get("primary"), "primary"),
                     "redeemed_at": _clean_time(
                         entry.get("redeemed_at"), "redeemed_at"
                     ),
@@ -486,8 +511,8 @@ class DeviceRegistry:
         if not isinstance(raw, dict):
             raise DevicesError("device registry paired_from must be an object")
         return {
-            "primary": _clean_hex(raw.get("primary"), "primary"),
-            "token": _clean_hex(raw.get("token"), "token"),
+            "primary": _clean_hex_legacy(raw.get("primary"), "primary"),
+            "token": _clean_hex_legacy(raw.get("token"), "token"),
             "paired_at": _clean_time(raw.get("paired_at"), "paired_at"),
         }
 
