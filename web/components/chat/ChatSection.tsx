@@ -145,6 +145,8 @@ export default function ChatSection() {
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [remindersLoading, setRemindersLoading] = useState(true);
   const [pendingSeed, setPendingSeed] = useState<{ key: string; text: string } | null>(null);
+  // Poll withdrawals in flight, keyed by conversation and poll id.
+  const pendingUnvotes = useRef<Set<string>>(new Set());
   // The key of a draft saved from this composer: the seed effect must
   // not pour it straight back into the box the composer just cleared
   // once the drafts refresh lands. The mark survives refreshes and is
@@ -841,11 +843,16 @@ export default function ChatSection() {
     (message: ChatMessage) => {
       if (!selected) return;
       const pollId = message.wire_id ?? String(message.id);
+      // A repeat click while a withdrawal is in flight would reach the
+      // server after the first one landed and read as "no standing vote".
+      const pendingKey = `${selected.kind}:${selected.key}:${pollId}`;
+      if (pendingUnvotes.current.has(pendingKey)) return;
+      pendingUnvotes.current.add(pendingKey);
       void run("Withdraw vote failed", () =>
         selected.kind === "group"
           ? unvoteGroupPoll(selected.key, pollId)
           : unvoteDmPoll(selected.key, pollId),
-      );
+      ).finally(() => pendingUnvotes.current.delete(pendingKey));
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [selected],
