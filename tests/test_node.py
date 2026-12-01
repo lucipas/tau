@@ -4074,7 +4074,16 @@ def test_send_group_edit_keeps_poll_unvote_on_scheduled_requeue(
     assert edit["ok"] is True
     legs = node.mailbox.outbox_list()
     assert len(legs) == 2
-    assert all(leg.poll_unvote == target for leg in legs)
+    # The edit keeps the withdrawal on the requeue — with the same
+    # operation id on both legs, so the requeued copy still reads as
+    # the same withdrawal attempt.
+    assert all(
+        leg.poll_unvote is not None
+        and leg.poll_unvote.get("author") == target["author"]
+        and leg.poll_unvote.get("sent_at") == target["sent_at"]
+        for leg in legs
+    )
+    assert legs[0].poll_unvote["op"] == legs[1].poll_unvote["op"]
 
 
 def test_send_group_edit_keeps_contact_on_scheduled_requeue(tmp_path, monkeypatch):

@@ -15700,6 +15700,34 @@ def test_stored_beacon_marker_survives_load_and_bad_shapes_drop():
     assert "beacon" not in _clean_stored_message(entry)
 
 
+def test_stored_poll_unvote_keeps_operation_id_on_load():
+    """A stored group-poll unvote keeps its withdrawal attempt's
+    operation id when the console reloads its history: the id is the
+    attempt's stable identity (see
+    :func:`tau.protocol.clean_group_poll_unvote_op`), so dropping it
+    here would lose the identity a replay check needs."""
+    from tau.webapi import _clean_stored_message
+
+    op = "ab" * 16
+    entry = _stored_message(1, "withdrew vote", direction="out")
+    entry["poll_unvote"] = {"author": "ef" * 16, "sent_at": 100.0, "op": op}
+    cleaned = _clean_stored_message(entry)
+    assert cleaned is not None
+    assert cleaned["poll_unvote"] == {
+        "author": "ef" * 16,
+        "sent_at": 100.0,
+        "op": op,
+    }
+
+    # A malformed id degrades the withdrawal instead of dropping it:
+    # the unvote survives without the identity.
+    entry["poll_unvote"] = {"author": "ef" * 16, "sent_at": 100.0, "op": "zz"}
+    assert _clean_stored_message(entry)["poll_unvote"] == {
+        "author": "ef" * 16,
+        "sent_at": 100.0,
+    }
+
+
 def test_corrupt_message_history_starts_empty(node, tmp_path):
     (tmp_path / "messages.json").write_text("{not json", encoding="utf-8")
     bridge = _bridge_with_data_dir(node, tmp_path)

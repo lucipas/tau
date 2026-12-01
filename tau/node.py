@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import random
+import secrets
 import socket
 import sys
 import tempfile
@@ -148,6 +149,7 @@ from .protocol import (
     APP_NAME,
     ASPECT,
     DEFAULT_MESSAGE_KIND,
+    GROUP_POLL_UNVOTE_OP_BYTES,
     MAX_FILE_BYTES,
     MAX_MAIL_REQUEST_BYTES,
     MAX_MAIL_TTL,
@@ -183,6 +185,8 @@ from .protocol import (
     build_read_receipt,
     clean_beacon,
     clean_group_poll_target,
+    clean_group_poll_unvote,
+    clean_group_poll_unvote_op,
     clean_group_poll_vote,
     clean_in_reply_to,
     clean_contact,
@@ -3350,16 +3354,19 @@ class TauNode:
         group_id: str,
         sender: str,
         poll_target: Dict[str, Any],
-    ) -> Tuple[bool, Optional[Tuple[float, int]]]:
+        unvote_op: Optional[str] = None,
+    ) -> Tuple[bool, Optional[Tuple[float, int]], bool]:
         """This sender's standing withdrawal for a retired-group poll.
 
-        Returns ``(withdrawn, latest_vote)``: whether the sender's
-        latest word for this poll in this group's history is already
-        a withdrawal, and the (send time, sequence) of their latest
-        vote for it (or ``None`` when they have none on record).
-        The same scan :meth:`_has_retired_group_poll` makes for the
-        poll itself, but for the sender's votes and withdrawals: the
-        tally's latest-word-wins rule (see
+        Returns ``(withdrawn, latest_vote, op_seen)``: whether the
+        sender's latest word for this poll in this group's history
+        is already a withdrawal, the (send time, sequence) of their
+        latest vote for it (or ``None`` when they have none on
+        record), and whether a stored withdrawal from this sender
+        for this poll carries the same operation id as the incoming
+        one.  The same scan :meth:`_has_retired_group_poll` makes
+        for the poll itself, but for the sender's votes and
+        withdrawals: the tally's latest-word-wins rule (see
         :func:`tau.group_polls._poll_tally`) is what decides whether
         a new withdrawal changes anything — a withdrawal after an
         intervening vote is a new withdrawal, not a repeat.  The
@@ -3371,24 +3378,31 @@ class TauNode:
         the durable marker check needs the same tie-breaker.  A
         history that cannot be read fails closed toward "not
         withdrawn": the durable marker still catches the repeat.
+        ``op_seen`` is independent of that order: the operation id
+        names one withdrawal attempt across copies with different
+        wire ids, so a stored copy of the same attempt says
+        duplicate even when an equal-time revote outranks it in
+        (send time, sequence) order — while a genuinely new
+        withdrawal mints a fresh id and never matches.
         """
         inbox = getattr(self, "inbox", None)
         if inbox is None:
-            return False, None
+            return False, None, False
         try:
             target = clean_group_poll_target(poll_target)
         except ProtocolError:
-            return False, None
+            return False, None, False
         try:
             history = inbox.list_messages(
                 limit=None, group=group_id, direction=None
             )
         except (OSError, ValueError):
-            return False, None
+            return False, None, False
         sender = (sender or "").lower()
         identity = (target["author"], target["sent_at"])
         latest_vote: Optional[Tuple[float, int]] = None
         latest_unvote: Optional[Tuple[float, int]] = None
+        op_seen = False
         for record in history:
             if record.get("group") != group_id:
                 continue
@@ -3417,10 +3431,16 @@ class TauNode:
             ) == identity:
                 if latest_unvote is None or key > latest_unvote:
                     latest_unvote = key
+                if (
+                    unvote_op is not None
+                    and clean_group_poll_unvote_op(unvote.get("op"))
+                    == unvote_op
+                ):
+                    op_seen = True
         withdrawn = latest_unvote is not None and (
             latest_vote is None or latest_unvote > latest_vote
         )
-        return (withdrawn, latest_vote)
+        return (withdrawn, latest_vote, op_seen)
 
     def _retired_group_poll_unvote_duplicate(
         self,
@@ -3431,18 +3451,31 @@ class TauNode:
         """True when this withdrawal was already stored for this poll.
 
         The history scan says so when the sender's latest word for
-        the poll is already a withdrawal; the durable marker says so
-        when the stored copy itself was evicted from the capped
-        history (see :meth:`tau.mailbox.Mailbox.
-        has_retired_group_poll_unvote`).  A withdrawal after an
-        intervening vote is not a duplicate — the marker for the
-        earlier withdrawal predates that vote.  A missing mailbox, a
-        missing marker method, or a malformed target reads as not a
-        duplicate.
+        the poll is already a withdrawal, or when a stored copy of
+        the same withdrawal attempt carries the same operation id —
+        the id names one attempt across copies with different wire
+        ids, so a replayed copy is a duplicate even after an
+        equal-time revote outranks the stored copy in (send time,
+        sequence) order.  The durable marker says so when the
+        stored copy itself was evicted from the capped history (see
+        :meth:`tau.mailbox.Mailbox.
+        has_retired_group_poll_unvote`), which checks the operation
+        id the same way.  A withdrawal after an intervening vote
+        is not a duplicate — the marker for the earlier withdrawal
+        predates that vote, and a genuinely new withdrawal mints a
+        fresh operation id.  A missing mailbox, a missing marker
+        method, or a malformed target reads as not a duplicate.
         """
-        withdrawn, latest_vote = self._retired_group_poll_unvote_state(
-            group_id, sender_hash, poll_target
+        unvote_op = None
+        if isinstance(poll_target, dict):
+            unvote_op = clean_group_poll_unvote_op(poll_target.get("op"))
+        withdrawn, latest_vote, op_seen = (
+            self._retired_group_poll_unvote_state(
+                group_id, sender_hash, poll_target, unvote_op=unvote_op
+            )
         )
+        if op_seen:
+            return True
         if withdrawn:
             return True
         mailbox = getattr(self, "mailbox", None)
@@ -3527,6 +3560,9 @@ class TauNode:
         carry the same tie-breaker — a vote at the same send time
         but a later sequence is still standing, and an equal-time
         marker must not suppress the withdrawal that follows it.
+        When the target carries the withdrawal attempt's operation
+        id it rides in the marker too, so a replayed copy of that
+        attempt matches even after an equal-time revote.
         Best-effort, like :meth:`_record_group_poll_identity`: the
         copy is already stored, so a mailbox failure is logged,
         never breaks the delivery.
@@ -3889,14 +3925,17 @@ class TauNode:
         ``retired_poll_unvote_duplicate`` instead.  The marker is
         recorded by the receipt paths only after the copy lands, so
         a failed append leaves no marker behind; and it is keyed by
-        the stored copy's send time and inbox sequence, so a later
-        withdrawal after an intervening vote is a new withdrawal,
-        not a repeat — and a vote at the same send time but a later
-        sequence is still standing, so the marker never covers the
-        withdrawal that follows that vote.
+        the stored copy's send time and inbox sequence, plus the
+        withdrawal attempt's operation id when the sender minted
+        one, so a later withdrawal after an intervening vote is a
+        new withdrawal, not a repeat — and a vote at the same send
+        time but a later sequence is still standing, so the marker
+        never covers the withdrawal that follows that vote — while
+        a replayed copy of the same attempt matches its marker by
+        operation id even after such a revote.
         """
         try:
-            target = clean_group_poll_target(poll_unvote)
+            target = clean_group_poll_unvote(poll_unvote)
         except ProtocolError:
             return None
         group_id = group.get("id") or ""
@@ -12611,7 +12650,10 @@ class TauNode:
         poll its target names, ``poll_unvote`` withdraws the sender's
         standing vote on that poll, and ``poll_close`` closes that
         poll; all ride on every leg the same way, and a queued leg
-        re-sends the same poll payload on retry.  At most one of the
+        re-sends the same poll payload on retry.  A withdrawal mints
+        its operation id here when the caller did not name one, so
+        every leg and retry of the attempt carries the same identity
+        (see :func:`tau.protocol.clean_group_poll_unvote_op`).  At most one of the
         four may be set.
 
         ``location`` pins a place on the message (see
@@ -12670,9 +12712,22 @@ class TauNode:
         cleaned_unvote: Optional[Dict[str, Any]] = None
         if poll_unvote is not None:
             try:
-                cleaned_unvote = clean_group_poll_target(poll_unvote)
+                cleaned_unvote = clean_group_poll_unvote(poll_unvote)
             except ProtocolError as exc:
                 raise NodeError(f"invalid poll unvote: {exc}") from exc
+            if cleaned_unvote.get("op") is None:
+                # One attempt, one identity: mint the operation id
+                # here, once per send, so every leg and queued retry
+                # of this withdrawal carries the same one (see
+                # :func:`tau.protocol.clean_group_poll_unvote_op`) —
+                # a copy with a fresh wire id still reads as the
+                # same attempt, while a later withdrawal mints a
+                # fresh one.  A caller that already named the
+                # attempt keeps its id.
+                cleaned_unvote = {
+                    **cleaned_unvote,
+                    "op": secrets.token_hex(GROUP_POLL_UNVOTE_OP_BYTES),
+                }
         if send_after is not None:
             if isinstance(send_after, bool) or not isinstance(
                 send_after, (int, float)

@@ -715,7 +715,7 @@ def encode_group_message(
         cleaned_close = clean_group_poll_target(poll_close)
     cleaned_unvote = None
     if poll_unvote is not None:
-        cleaned_unvote = clean_group_poll_target(poll_unvote)
+        cleaned_unvote = clean_group_poll_unvote(poll_unvote)
     payload = {
         "type": "group_message",
         "v": PROTOCOL_VERSION,
@@ -920,7 +920,7 @@ def parse_group_message(raw: Any) -> Dict[str, Any]:
     )
     parsed_vote = _clean_group_poll_vote_or_none(payload.get("poll_vote"))
     parsed_close = _clean_group_poll_target_or_none(payload.get("poll_close"))
-    parsed_unvote = _clean_group_poll_target_or_none(
+    parsed_unvote = _clean_group_poll_unvote_or_none(
         payload.get("poll_unvote")
     )
     if sum(
@@ -974,6 +974,10 @@ MAX_GROUP_POLL_OPTIONS = 8
 MIN_GROUP_POLL_OPTIONS = 2
 MAX_GROUP_POLL_OPTION_CHARS = 100
 
+# One withdrawal attempt's operation id is this many random bytes,
+# hex-encoded (see :func:`clean_group_poll_unvote_op`).
+GROUP_POLL_UNVOTE_OP_BYTES = 16
+
 
 def clean_group_poll_target(value: Any) -> Dict[str, Any]:
     """Validate a group-poll reference: author hash plus shared send time."""
@@ -998,6 +1002,44 @@ def clean_group_poll_target(value: Any) -> Dict[str, Any]:
     return {"author": author.lower(), "sent_at": sent_at}
 
 
+def clean_group_poll_unvote_op(value: Any) -> Optional[str]:
+    """Validate a poll-unvote operation id, or ``None``.
+
+    The id is one withdrawal attempt's stable identity: 16 random
+    bytes as 32 lowercase hex characters (see
+    ``GROUP_POLL_UNVOTE_OP_BYTES``), minted once by the sender and
+    carried on every leg and retry of that attempt, so a copy with a
+    fresh wire id still reads as the same attempt.  An absent or
+    malformed id reads as ``None`` — a legacy unvote without one —
+    so a malformed id degrades the withdrawal instead of dropping
+    it, like any other malformed sub-field.
+    """
+    if not isinstance(value, str) or len(value) != 2 * GROUP_POLL_UNVOTE_OP_BYTES:
+        return None
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return None
+    return value.lower()
+
+
+def clean_group_poll_unvote(value: Any) -> Dict[str, Any]:
+    """Validate a group-poll unvote: its poll target plus operation id.
+
+    The target names the poll (author hash plus shared send time);
+    ``op`` names this withdrawal attempt (see
+    :func:`clean_group_poll_unvote_op`).  A legacy unvote carries
+    no ``op`` and the key is omitted, so stored records keep their
+    shape until a sender that mints ids writes one.
+    """
+    target = clean_group_poll_target(value)
+    unvote = {"author": target["author"], "sent_at": target["sent_at"]}
+    op = clean_group_poll_unvote_op(value.get("op"))
+    if op is not None:
+        unvote["op"] = op
+    return unvote
+
+
 def clean_group_poll_vote(value: Any) -> Dict[str, Any]:
     """Validate a group-poll vote: its poll target plus an option index."""
     if not isinstance(value, dict):
@@ -1012,6 +1054,13 @@ def clean_group_poll_vote(value: Any) -> Dict[str, Any]:
 def _clean_group_poll_target_or_none(value: Any) -> Optional[Dict[str, Any]]:
     try:
         return clean_group_poll_target(value)
+    except ProtocolError:
+        return None
+
+
+def _clean_group_poll_unvote_or_none(value: Any) -> Optional[Dict[str, Any]]:
+    try:
+        return clean_group_poll_unvote(value)
     except ProtocolError:
         return None
 

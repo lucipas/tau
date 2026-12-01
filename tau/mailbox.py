@@ -68,10 +68,13 @@ from .protocol import (
     ProtocolError,
     _clean_group_poll_options_or_none,
     _clean_group_poll_target_or_none,
+    _clean_group_poll_unvote_or_none,
     _clean_group_poll_vote_or_none,
     clean_beacon,
     clean_contact,
     clean_group_poll_target,
+    clean_group_poll_unvote,
+    clean_group_poll_unvote_op,
     clean_group_poll_vote,
     clean_group_topic,
     clean_in_reply_to,
@@ -214,6 +217,7 @@ def _retired_group_poll_unvote_key(
     sent_at: float,
     unvote_sent_at: float,
     unvote_seq: int,
+    unvote_op: Optional[str] = None,
 ) -> str:
     """One flat key for a retired-group unvote.
 
@@ -233,11 +237,22 @@ def _retired_group_poll_unvote_key(
     suppress the withdrawal that follows it.  Both floats are keyed
     by repr so the exact values a sender signed round-trip through
     the marker store (see :func:`_group_retraction_key`).
+    ``unvote_op`` is the withdrawal attempt's operation id when the
+    sender minted one (see
+    :func:`tau.protocol.clean_group_poll_unvote_op`): it rides as a
+    ``:op:<id>`` suffix, so a repeat copy of the same attempt —
+    fresh wire id, same attempt — matches its marker even after an
+    equal-time revote outranks the marker in (send time, sequence)
+    order, while a genuinely new withdrawal mints a fresh id and
+    never matches.  A legacy marker carries no suffix.
     """
-    return (
+    key = (
         f"{sender_hash}:{group_id}:{author_hash}:{float(sent_at)!r}"
         f":{float(unvote_sent_at)!r}:{int(unvote_seq)}"
     )
+    if unvote_op is not None:
+        key += f":op:{unvote_op}"
+    return key
 
 
 def _retired_group_poll_unvote_key_for(
@@ -253,9 +268,12 @@ def _retired_group_poll_unvote_key_for(
     poll author's hash and the poll's shared send time — and the
     withdrawal time must be numeric.  The sequence is the stored
     copy's inbox sequence; an unknown one reads as 0, the earliest
-    possible, so it never claims to outrank a standing vote.
-    Anything else cannot name a withdrawal and never matches a
-    marker.
+    possible, so it never claims to outrank a standing vote.  When
+    the target carries the withdrawal attempt's operation id it
+    rides in the key (see :func:`_retired_group_poll_unvote_key`),
+    so the marker names the attempt, not just its time and
+    sequence.  Anything else cannot name a withdrawal and never
+    matches a marker.
     """
     if not isinstance(sender_hash, str) or not isinstance(group_id, str):
         return None
@@ -281,6 +299,7 @@ def _retired_group_poll_unvote_key_for(
             float(sent_at),
             float(unvote_sent_at),
             unvote_seq,
+            clean_group_poll_unvote_op(target.get("op")),
         )
     except (TypeError, ValueError, OverflowError):
         return None
@@ -1170,7 +1189,7 @@ class OutboxEntry:
         except ProtocolError:
             poll_vote = None
         try:
-            poll_unvote = clean_group_poll_target(raw.get("poll_unvote"))
+            poll_unvote = clean_group_poll_unvote(raw.get("poll_unvote"))
         except ProtocolError:
             poll_unvote = None
         try:
@@ -2224,7 +2243,7 @@ class Mailbox:
         clean_unvote: Optional[Dict[str, Any]] = None
         if poll_unvote is not None:
             try:
-                clean_unvote = clean_group_poll_target(poll_unvote)
+                clean_unvote = clean_group_poll_unvote(poll_unvote)
             except ProtocolError as exc:
                 raise MailboxError(f"invalid poll unvote: {exc}") from exc
         if len(to) != _DESTINATION_BYTES:
@@ -3793,8 +3812,15 @@ class Mailbox:
         is the tally's tie-breaker: a vote at the same send time
         but a later sequence is still standing, so the marker must
         carry it to say whether the stored withdrawal outranks that
-        vote.  It lives for the possible arrival lifetime of a
-        duplicate copy (RETIRED_GROUP_POLL_UNVOTE_RETENTION), like a
+        vote.  When the target carries the withdrawal attempt's
+        operation id (see
+        :func:`tau.protocol.clean_group_poll_unvote_op`) it rides
+        in the key too, so a replayed copy of that attempt matches
+        its marker even after an equal-time revote outranks the
+        marker in (send time, sequence) order — while a genuinely
+        new withdrawal, with a fresh id, records under its own key.
+        It lives for the possible arrival lifetime of a duplicate
+        copy (RETIRED_GROUP_POLL_UNVOTE_RETENTION), like a
         retraction marker.  Recording the same withdrawal again
         refreshes its expiry.  Returns False when the identity
         cannot be formed (a non-hex sender or group, a malformed
@@ -3873,12 +3899,25 @@ class Mailbox:
         malformed target, or a non-numeric vote time, cannot match
         a recorded marker.  A marker recorded without a sequence
         reads as sequence 0, the earliest possible.
+
+        A withdrawal that carries an operation id (see
+        :func:`tau.protocol.clean_group_poll_unvote_op`) is also
+        covered when a live marker names the same attempt: the id
+        survives copies with different wire ids, so a replayed
+        copy of that withdrawal is a duplicate independently of
+        the vote-order comparison — even when an equal-time revote
+        outranks the marker in (send time, sequence) order.  A
+        genuinely new withdrawal mints a fresh id and never
+        matches the earlier attempt's marker.
         """
         prefix = _retired_group_poll_unvote_prefix(
             sender_hash, group_id, target
         )
         if prefix is None:
             return False
+        unvote_op = None
+        if isinstance(target, dict):
+            unvote_op = clean_group_poll_unvote_op(target.get("op"))
         try:
             vote_at = (
                 float(latest_vote_sent_at)
@@ -3907,11 +3946,22 @@ class Mailbox:
                     continue
                 try:
                     rest = key[len(prefix):]
-                    unvote_at_s, _, unvote_seq_s = rest.partition(":")
-                    unvote_at = float(unvote_at_s)
-                    unvote_seq = int(unvote_seq_s) if unvote_seq_s else 0
-                except (TypeError, ValueError, OverflowError):
+                    parts = rest.split(":")
+                    unvote_at = float(parts[0])
+                    unvote_seq = int(parts[1]) if len(parts) > 1 and parts[1] else 0
+                    marker_op = (
+                        parts[3]
+                        if len(parts) > 3 and parts[2] == "op"
+                        else None
+                    )
+                except (TypeError, ValueError, OverflowError, IndexError):
                     continue
+                if (
+                    unvote_op is not None
+                    and marker_op is not None
+                    and marker_op == unvote_op
+                ):
+                    return True
                 if vote_at is None or (unvote_at, unvote_seq) >= (
                     vote_at,
                     vote_seq,
@@ -4704,7 +4754,7 @@ def seal_message(
     # applies (see parse_group_message).
     cleaned_options = _clean_group_poll_options_or_none(poll_options)
     cleaned_vote = _clean_group_poll_vote_or_none(poll_vote)
-    cleaned_unvote = _clean_group_poll_target_or_none(poll_unvote)
+    cleaned_unvote = _clean_group_poll_unvote_or_none(poll_unvote)
     cleaned_close = _clean_group_poll_target_or_none(poll_close)
     if sum(
         field is not None
@@ -4963,7 +5013,7 @@ def _validated_sealed_message(payload: Dict[str, Any]) -> Dict[str, Any]:
         payload.get("poll_options")
     )
     sealed_vote = _clean_group_poll_vote_or_none(payload.get("poll_vote"))
-    sealed_unvote = _clean_group_poll_target_or_none(
+    sealed_unvote = _clean_group_poll_unvote_or_none(
         payload.get("poll_unvote")
     )
     sealed_close = _clean_group_poll_target_or_none(

@@ -16,6 +16,8 @@ from tau.protocol import (
     build_announce,
     clean_beacon,
     clean_contact,
+    clean_group_poll_unvote,
+    clean_group_poll_unvote_op,
     clean_location,
     decode,
     derive_group_id,
@@ -1166,6 +1168,46 @@ def test_group_poll_vote_and_close_roundtrip():
     assert parsed["poll_vote"] is None
     assert parsed["poll_options"] is None
     assert parsed["poll_close"] is None
+
+
+def test_group_poll_unvote_operation_id_roundtrip():
+    # Issue #879: a withdrawal attempt carries a stable operation id
+    # on the wire, so a copy with a fresh wire id still reads as the
+    # same attempt.  The id survives the group build/parse round-trip
+    # and is canonicalised to lowercase; a legacy unvote without one
+    # keeps its shape, and a malformed id degrades to a legacy
+    # unvote instead of dropping the withdrawal.
+    target = {"author": "ab" * 16, "sent_at": 1234.5, "op": "AA" * 16}
+    data = encode_group_message(
+        "withdrew vote",
+        message_id="f" * 32,
+        poll_unvote=target,
+        **_poll_group_kwargs(),
+    )
+    assert parse_group_message(data)["poll_unvote"] == {
+        "author": "ab" * 16,
+        "sent_at": 1234.5,
+        "op": "aa" * 16,
+    }
+    legacy = {"author": "ab" * 16, "sent_at": 1234.5}
+    data = encode_group_message(
+        "withdrew vote",
+        message_id="f" * 32,
+        poll_unvote=legacy,
+        **_poll_group_kwargs(),
+    )
+    assert parse_group_message(data)["poll_unvote"] == legacy
+    assert clean_group_poll_unvote(
+        {"author": "ab" * 16, "sent_at": 1.0, "op": "zz"}
+    ) == {"author": "ab" * 16, "sent_at": 1.0}
+    assert clean_group_poll_unvote_op("AA" * 16) == "aa" * 16
+    assert clean_group_poll_unvote_op("zz") is None
+    assert clean_group_poll_unvote_op(None) is None
+    assert clean_group_poll_unvote_op(42) is None
+    with pytest.raises(ProtocolError):
+        clean_group_poll_unvote({"author": "zz", "sent_at": 1.0})
+    with pytest.raises(ProtocolError):
+        clean_group_poll_unvote({"author": "ab" * 16, "sent_at": "soon"})
 
 
 def test_group_poll_rejects_two_poll_fields():
