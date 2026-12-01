@@ -1115,3 +1115,41 @@ describe("ChatSection ignored groups", () => {
     expect(screen.queryByText("crew history")).toBeNull();
   });
 });
+
+describe("ChatSection poll unvote", () => {
+  it("a rapid double-click withdraws only once", async () => {
+    window.location.hash = `#chat?peer=${PEER_HASH}`;
+    render(
+      <TauContext.Provider
+        value={fakeTau({
+          peers: [makePeer({ destination: PEER_HASH, name: "Alice" })],
+          messages: [
+            makeMessage({
+              id: 1,
+              peer: PEER_HASH,
+              text: "Tea or coffee?",
+              wire_id: "wire-poll",
+              poll_options: ["Tea", "Coffee"],
+              poll: {
+                options: ["Tea", "Coffee"],
+                counts: [0, 1],
+                total: 1,
+                closed: false,
+                voters: [],
+                my_vote: 1,
+              },
+            }),
+          ],
+        })}
+      >
+        <ChatSection />
+      </TauContext.Provider>,
+    );
+    const button = await screen.findByRole("button", { name: "Withdraw vote" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(calls.filter((c) => c === "POST /api/dm/unvote")).toHaveLength(1),
+    );
+  });
+});

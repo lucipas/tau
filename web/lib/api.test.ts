@@ -80,6 +80,8 @@ import {
   stopBeacon,
   tanMediaUrl,
   unpinChannelMessage,
+  unvoteDmPoll,
+  unvoteGroupPoll,
   unvoteTanPoll,
   updateBeaconPosition,
   voteChannelPoll,
@@ -650,6 +652,16 @@ it("schedules a Tan repost or quote with kind and target_post", async () => {
     expect(bodyOf(0)).toEqual({ to: "alice", poll: "wire1", option: 2 });
     await closeDmPoll("alice", "wire1");
     expect(captured[1].url).toBe("/api/dm/close-poll");
+    expect(bodyOf(1)).toEqual({ to: "alice", poll: "wire1" });
+  });
+
+  it("withdraws group and DM poll votes on the unvote routes", async () => {
+    nextJson = { ok: true, messages: [], response: {} };
+    await unvoteGroupPoll("crew", "wire1");
+    expect(captured[0].url).toBe("/api/groups/unvote");
+    expect(bodyOf(0)).toEqual({ group: "crew", poll: "wire1" });
+    await unvoteDmPoll("alice", "wire1");
+    expect(captured[1].url).toBe("/api/dm/unvote");
     expect(bodyOf(1)).toEqual({ to: "alice", poll: "wire1" });
   });
 

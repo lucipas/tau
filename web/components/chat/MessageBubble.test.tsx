@@ -159,6 +159,40 @@ describe("MessageBubble", () => {
     expect(onVotePoll).toHaveBeenCalledWith(expect.objectContaining({ id: 10 }), 1);
   });
 
+  it("offers Withdraw vote after voting and calls onUnvotePoll", () => {
+    const onUnvotePoll = vi.fn();
+    render(
+      <MessageBubble
+        message={makeMessage({
+          id: 10,
+          text: "Best band?",
+          poll_options: ["Reticulum", "LoRa"],
+          poll: { options: ["Reticulum", "LoRa"], counts: [3, 1], total: 4, closed: false, voters: [], my_vote: 1 },
+        })}
+        onUnvotePoll={onUnvotePoll}
+        now={1700000060}
+      />,
+    );
+    fireEvent.click(screen.getByText("Withdraw vote"));
+    expect(onUnvotePoll).toHaveBeenCalledWith(expect.objectContaining({ id: 10 }));
+  });
+
+  it("hides Withdraw vote when you have not voted", () => {
+    render(
+      <MessageBubble
+        message={makeMessage({
+          id: 10,
+          text: "Best band?",
+          poll_options: ["Reticulum", "LoRa"],
+          poll: { options: ["Reticulum", "LoRa"], counts: [3, 1], total: 4, closed: false, voters: [], my_vote: null },
+        })}
+        onUnvotePoll={vi.fn()}
+        now={1700000060}
+      />,
+    );
+    expect(screen.queryByText("Withdraw vote")).toBeNull();
+  });
+
   it("renders a location pin with an open-in-maps link", () => {
     render(
       <MessageBubble

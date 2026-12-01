@@ -533,6 +533,10 @@ export async function closeGroupPoll(group: string, poll: string): Promise<Group
   return post("/api/groups/close-poll", { group, poll });
 }
 
+export async function unvoteGroupPoll(group: string, poll: string): Promise<GroupPollActionResult> {
+  return post("/api/groups/unvote", { group, poll });
+}
+
 /** Voting/closing a DM poll returns the sent vote/close + node response. */
 export type DmPollActionResult = GroupPollActionResult;
 
@@ -546,6 +550,10 @@ export async function voteDmPoll(
 
 export async function closeDmPoll(peer: string, poll: string): Promise<DmPollActionResult> {
   return post("/api/dm/close-poll", { to: peer, poll });
+}
+
+export async function unvoteDmPoll(peer: string, poll: string): Promise<DmPollActionResult> {
+  return post("/api/dm/unvote", { to: peer, poll });
 }
 
 // --------------------------------------------------------------- beacons --

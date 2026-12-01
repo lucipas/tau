@@ -143,7 +143,7 @@ beforeEach(() => {
               total: 2,
               closed: false,
               voters: [],
-              my_vote: null,
+              my_vote: 1,
               own: true,
             },
           },

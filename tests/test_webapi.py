@@ -368,6 +368,7 @@ class FakeNode:
         poll_options=None,
         poll_vote=None,
         poll_close=None,
+        poll_unvote=None,
     ):
         self.sent.append((peer.name, text, in_reply_to))
         self.last_expires_at = expires_at
@@ -379,6 +380,7 @@ class FakeNode:
         self.last_poll_options = poll_options
         self.last_poll_vote = poll_vote
         self.last_poll_close = poll_close
+        self.last_poll_unvote = poll_unvote
         # A distinct wire id per send, like the real node's generated id.
         wire_id = f"{len(self.sent):032d}"
         return {
@@ -393,7 +395,7 @@ class FakeNode:
         self, group, text, *, timeout=20.0, discover_timeout=None, queue=True,
         expires_at=None, send_after=None, in_reply_to=None,
         kind=None, location=None, contact=None, beacon=None,
-        poll_options=None, poll_vote=None, poll_close=None,
+        poll_options=None, poll_vote=None, poll_close=None, poll_unvote=None,
     ):
         self.group_sent.append((group["name"], text))
         self.last_group_expires_at = expires_at
@@ -406,6 +408,7 @@ class FakeNode:
         self.last_group_poll_options = poll_options
         self.last_group_poll_vote = poll_vote
         self.last_group_poll_close = poll_close
+        self.last_group_poll_unvote = poll_unvote
         names = {PEER_HASH: "alice", BOB_HASH: "bob"}
         results = []
         for member in group["members"]:
@@ -20013,6 +20016,7 @@ def test_group_send_with_poll_options_posts_poll(bridge, node):
     assert node.last_group_poll_options == ["Tea", "Coffee"]
     assert node.last_group_poll_vote is None
     assert node.last_group_poll_close is None
+    assert node.last_group_poll_unvote is None
 
 
 def test_group_poll_vote_endpoint_votes_by_number_and_text(bridge, node):
@@ -20098,6 +20102,68 @@ def test_group_poll_vote_endpoint_refuses_close_recorded_under_successor_id(
         "/api/groups/vote",
         method="POST",
         body={"group": "road trip", "poll": "wire-poll", "option": 1},
+    )
+    assert status == 400
+    assert "closed" in payload["error"]["message"]
+
+
+def _seed_own_group_vote(node, group_id):
+    """This node's own vote for Coffee on the seeded group poll."""
+    own_vote = {
+        "from": "tester",
+        "destination": node.destination_hexhash,
+        "text": "voted: Coffee",
+        "kind": "group",
+        "group": group_id,
+        "group_name": "crew",
+        "sent_at": 112.0,
+        "received_at": 113.0,
+        "id": "wire-own-vote",
+        "direction": "out",
+        "poll_vote": {"target": {"author": PEER_HASH, "sent_at": 100.0}, "option": 1},
+    }
+    node.inbox.append(dict(own_vote))
+
+
+def test_group_poll_unvote_endpoint_withdraws_vote(bridge, node):
+    group_id = _seed_group_poll(node, bridge)
+    _seed_own_group_vote(node, group_id)
+    status, _, payload = _json(
+        bridge,
+        "/api/groups/unvote",
+        method="POST",
+        body={"group": "crew", "poll": "wire-poll"},
+    )
+    assert status == 200
+    assert node.group_sent[-1] == ("crew", "withdrew vote")
+    assert node.last_group_poll_unvote == {
+        "author": PEER_HASH,
+        "sent_at": 100.0,
+    }
+    assert node.last_group_poll_vote is None
+    assert node.last_group_poll_close is None
+
+
+def test_group_poll_unvote_endpoint_refuses_without_vote(bridge, node):
+    _seed_group_poll(node, bridge)
+    status, _, payload = _json(
+        bridge,
+        "/api/groups/unvote",
+        method="POST",
+        body={"group": "crew", "poll": "wire-poll"},
+    )
+    assert status == 400
+    assert "no vote" in payload["error"]["message"]
+
+
+def test_group_poll_unvote_endpoint_refuses_closed_poll(bridge, node):
+    group_id = _seed_group_poll(node, bridge, close=True)
+    _seed_own_group_vote(node, group_id)
+    status, _, payload = _json(
+        bridge,
+        "/api/groups/unvote",
+        method="POST",
+        body={"group": "crew", "poll": "wire-poll"},
     )
     assert status == 400
     assert "closed" in payload["error"]["message"]
@@ -20565,6 +20631,66 @@ def test_dm_poll_vote_endpoint_refuses_closed_poll(bridge, node):
         "/api/dm/vote",
         method="POST",
         body={"to": "alice", "poll": "wire-dm-poll", "option": 1},
+    )
+    assert status == 400
+    assert "closed" in payload["error"]["message"]
+
+
+def _seed_own_dm_vote(node):
+    """This node's own vote for Coffee on the seeded DM poll."""
+    own_vote = {
+        "from": "tester",
+        "destination": PEER_HASH,
+        "text": "voted: Coffee",
+        "kind": "chat",
+        "sent_at": 112.0,
+        "received_at": 113.0,
+        "id": "wire-dm-own-vote",
+        "direction": "out",
+        "poll_vote": {"target": {"author": PEER_HASH, "sent_at": 100.0}, "option": 1},
+    }
+    node.inbox.append(dict(own_vote))
+
+
+def test_dm_poll_unvote_endpoint_withdraws_vote(bridge, node):
+    _seed_dm_poll(node, bridge)
+    _seed_own_dm_vote(node)
+    status, _, payload = _json(
+        bridge,
+        "/api/dm/unvote",
+        method="POST",
+        body={"to": "alice", "poll": "wire-dm-poll"},
+    )
+    assert status == 200
+    assert node.sent[-1][1] == "withdrew vote"
+    assert node.last_poll_unvote == {
+        "author": PEER_HASH,
+        "sent_at": 100.0,
+    }
+    assert node.last_poll_vote is None
+    assert node.last_poll_close is None
+
+
+def test_dm_poll_unvote_endpoint_refuses_without_vote(bridge, node):
+    _seed_dm_poll(node, bridge)
+    status, _, payload = _json(
+        bridge,
+        "/api/dm/unvote",
+        method="POST",
+        body={"to": "alice", "poll": "wire-dm-poll"},
+    )
+    assert status == 400
+    assert "no vote" in payload["error"]["message"]
+
+
+def test_dm_poll_unvote_endpoint_refuses_closed_poll(bridge, node):
+    _seed_dm_poll(node, bridge, close=True)
+    _seed_own_dm_vote(node)
+    status, _, payload = _json(
+        bridge,
+        "/api/dm/unvote",
+        method="POST",
+        body={"to": "alice", "poll": "wire-dm-poll"},
     )
     assert status == 400
     assert "closed" in payload["error"]["message"]

@@ -42,8 +42,10 @@ script) can read what arrives from the mesh and send messages back:
     POST /api/groups/invite/revoke invalidate every invite minted for a group ``{"group": "..."}``
     POST /api/groups/join join a group with an invite link ``{"link": "tau://invite/..."}``
     POST /api/groups/vote vote on a group poll ``{"group": "...", "poll": "<wire id>", "option": <1-based number or exact text>}``
+    POST /api/groups/unvote withdraw your vote on a group poll ``{"group": "...", "poll": "<wire id>"}``
     POST /api/groups/close-poll close a group poll you created ``{"group": "...", "poll": "<wire id>"}``
     POST /api/dm/vote vote on a DM poll ``{"to": "...", "poll": "<wire id>", "option": <1-based number or exact text>}``
+    POST /api/dm/unvote withdraw your vote on a DM poll ``{"to": "...", "poll": "<wire id>"}``
     POST /api/dm/close-poll close a DM poll you created ``{"to": "...", "poll": "<wire id>"}``
     POST /api/groups/leave leave ``{"group": "..."}`` — members only;
                            a group this node created uses delete instead
@@ -6662,6 +6664,7 @@ class WebBridge:
         poll_options: Optional[List[str]] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         location: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
@@ -6677,7 +6680,9 @@ class WebBridge:
         poll: the text is the question and the options ride alongside
         it.  ``poll_vote`` and ``poll_close`` are the same send for a
         vote and a close (used by :meth:`send_dm_poll_vote` and
-        :meth:`close_dm_poll`); at most one of the three may be set.
+        :meth:`close_dm_poll`); ``poll_unvote`` withdraws a vote (used
+        by :meth:`send_dm_poll_unvote`); at most one of the four may
+        be set.
 
         ``location`` pins a place on the message (``{"lat": ..,
         "lon": .., "name": ..}``); a pin sent without its own text
@@ -6780,11 +6785,11 @@ class WebBridge:
                 raise ValueError(str(exc)) from exc
         if sum(
             field is not None
-            for field in (poll_options, poll_vote, poll_close)
+            for field in (poll_options, poll_vote, poll_close, poll_unvote)
         ) > 1:
             raise ValueError(
                 "a message can carry only one of poll_options, "
-                "poll_vote, poll_close"
+                "poll_vote, poll_close, poll_unvote"
             )
         peer = self.node.resolve_peer(target.strip(), timeout=min(timeout, 10.0))
         in_reply_to = self._resolve_console_reply(peer.hexhash, reply_to)
@@ -6805,6 +6810,7 @@ class WebBridge:
             poll_options=cleaned_options,
             poll_vote=poll_vote,
             poll_close=poll_close,
+            poll_unvote=poll_unvote,
             location=cleaned_location,
             contact=cleaned_contact,
         )
@@ -6839,6 +6845,7 @@ class WebBridge:
                 poll_options=cleaned_options,
                 poll_vote=poll_vote,
                 poll_close=poll_close,
+                poll_unvote=poll_unvote,
                 location=cleaned_location,
                 contact=cleaned_contact,
             )
@@ -6900,6 +6907,7 @@ class WebBridge:
         poll_options: Optional[List[str]] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         location: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -6927,8 +6935,9 @@ class WebBridge:
         so the console renders the poll as soon as it is sent.
         ``poll_vote`` and ``poll_close`` are the same fan-out for a
         vote and a close (used by :meth:`send_group_poll_vote` and
-        :meth:`close_group_poll`); at most one of the three may be
-        set.
+        :meth:`close_group_poll`); ``poll_unvote`` withdraws a vote
+        (used by :meth:`send_group_poll_unvote`); at most one of the
+        four may be set.
 
         ``location`` pins a place on every leg (``{"lat": ..,
         "lon": .., "name": ..}``); a pin sent without its own text
@@ -7053,11 +7062,11 @@ class WebBridge:
                 raise ValueError(str(exc)) from exc
         if sum(
             field is not None
-            for field in (poll_options, poll_vote, poll_close)
+            for field in (poll_options, poll_vote, poll_close, poll_unvote)
         ) > 1:
             raise ValueError(
                 "a group message can carry only one of poll_options, "
-                "poll_vote, poll_close"
+                "poll_vote, poll_close, poll_unvote"
             )
         response = self.node.send_group_message(
             group_record,
@@ -7069,6 +7078,7 @@ class WebBridge:
             poll_options=cleaned_options,
             poll_vote=poll_vote,
             poll_close=poll_close,
+            poll_unvote=poll_unvote,
             location=cleaned_location,
             contact=cleaned_contact,
         )
@@ -7125,6 +7135,7 @@ class WebBridge:
                     poll_options=cleaned_options,
                     poll_vote=poll_vote,
                     poll_close=poll_close,
+                    poll_unvote=poll_unvote,
                     location=cleaned_location,
                     contact=cleaned_contact,
                 )
@@ -7599,6 +7610,58 @@ class WebBridge:
             },
         )
 
+    def send_group_poll_unvote(
+        self,
+        group: str,
+        poll_ref: Any,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Withdraw this node's vote on a group poll from the console.
+
+        ``poll_ref`` is a wire id or unique prefix of the poll.  The
+        unvote fans out like any group message, so an offline member
+        still gets it from the outbox; the tally refreshes on the next
+        snapshot read.  A closed poll refuses the unvote, and a poll
+        this node never voted on refuses it too, like the CLI does.
+        """
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError("target group is required")
+        self.node.groups.list_groups()
+        group_record = self.node.groups.find(group.strip())
+        # A poll posted before a rename lives under a predecessor id:
+        # resolve it and tally it across the group's verified lineage,
+        # or a close recorded under the successor id never blocks the
+        # unvote.
+        group_ids = self.node.groups.lineage(group_record["id"])
+        poll = self._resolve_group_poll_record(group_ids, poll_ref)
+        inbox = getattr(self.node, "inbox", None)
+        history = (
+            inbox.list_messages(limit=None, group=group_ids, direction=None)
+            if inbox is not None
+            else []
+        )
+        own_hash = getattr(self.node, "destination_hexhash", None)
+        # The tally spans the lineage too: a close recorded under the
+        # successor id still counts toward a poll posted under a
+        # predecessor id, or an unvote on a closed poll is allowed.
+        tally = group_poll_tally(
+            history, poll, own_hash=own_hash, conversation_ids=group_ids
+        )
+        if tally["closed"]:
+            raise ValueError("this poll is closed")
+        if tally["my_vote"] is None:
+            raise ValueError("you have no vote on this poll to withdraw")
+        identity = poll_identity(poll, own_hash)
+        if identity is None:
+            raise ValueError("this poll has no usable identity")
+        return self.send_group_message(
+            group_record["id"],
+            "withdrew vote",
+            poll_unvote={
+                "author": identity[0],
+                "sent_at": identity[1],
+            },
+        )
+
     def close_group_poll(
         self, group: str, poll_ref: Any
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -7733,6 +7796,50 @@ class WebBridge:
             poll_vote={
                 "target": {"author": identity[0], "sent_at": identity[1]},
                 "option": index,
+            },
+        )
+        return ([message] if message is not None else []), response
+
+    def send_dm_poll_unvote(
+        self,
+        target: str,
+        poll_ref: Any,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Withdraw this node's vote on a DM poll from the console.
+
+        ``poll_ref`` is a wire id or unique prefix of the poll.  The
+        unvote is a DM like any other, so an offline peer still gets
+        it from the outbox; the tally refreshes on the next snapshot
+        read.  A closed poll refuses the unvote, and a poll this node
+        never voted on refuses it too, like the CLI does.
+        """
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("target peer is required")
+        peer = self.node.resolve_peer(target.strip(), timeout=10.0)
+        poll = self._resolve_dm_poll_record(peer.hexhash, poll_ref)
+        inbox = getattr(self.node, "inbox", None)
+        history = (
+            inbox.list_messages(
+                limit=None, peer=peer.hexhash, direction=None
+            )
+            if inbox is not None
+            else []
+        )
+        own_hash = getattr(self.node, "destination_hexhash", None)
+        tally = dm_poll_tally(history, poll, own_hash=own_hash)
+        if tally["closed"]:
+            raise ValueError("this poll is closed")
+        if tally["my_vote"] is None:
+            raise ValueError("you have no vote on this poll to withdraw")
+        identity = poll_identity(poll, own_hash)
+        if identity is None:
+            raise ValueError("this poll has no usable identity")
+        message, response = self.send_message(
+            peer.hexhash,
+            "withdrew vote",
+            poll_unvote={
+                "author": identity[0],
+                "sent_at": identity[1],
             },
         )
         return ([message] if message is not None else []), response
@@ -16695,7 +16802,11 @@ class _WebHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json({"ok": True, **updated}, head_only)
                 return
-            if path in ("/api/groups/vote", "/api/groups/close-poll"):
+            if path in (
+                "/api/groups/vote",
+                "/api/groups/unvote",
+                "/api/groups/close-poll",
+            ):
                 target = body.get("group")
                 poll_ref = body.get("poll")
                 if not isinstance(target, str) or not target.strip():
@@ -16716,6 +16827,10 @@ class _WebHandler(BaseHTTPRequestHandler):
                     if path == "/api/groups/vote":
                         messages, response = self.bridge.send_group_poll_vote(
                             target.strip(), poll_ref.strip(), body.get("option")
+                        )
+                    elif path == "/api/groups/unvote":
+                        messages, response = self.bridge.send_group_poll_unvote(
+                            target.strip(), poll_ref.strip()
                         )
                     else:
                         messages, response = self.bridge.close_group_poll(
@@ -16739,7 +16854,11 @@ class _WebHandler(BaseHTTPRequestHandler):
                     head_only,
                 )
                 return
-            if path in ("/api/dm/vote", "/api/dm/close-poll"):
+            if path in (
+                "/api/dm/vote",
+                "/api/dm/unvote",
+                "/api/dm/close-poll",
+            ):
                 target = body.get("to")
                 poll_ref = body.get("poll")
                 if not isinstance(target, str) or not target.strip():
@@ -16760,6 +16879,10 @@ class _WebHandler(BaseHTTPRequestHandler):
                     if path == "/api/dm/vote":
                         messages, response = self.bridge.send_dm_poll_vote(
                             target.strip(), poll_ref.strip(), body.get("option")
+                        )
+                    elif path == "/api/dm/unvote":
+                        messages, response = self.bridge.send_dm_poll_unvote(
+                            target.strip(), poll_ref.strip()
                         )
                     else:
                         messages, response = self.bridge.close_dm_poll(
