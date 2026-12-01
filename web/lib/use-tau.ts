@@ -196,14 +196,13 @@ export function useTau(): UseTauResult {
   snapshotRef.current = snapshot;
 
   // Monotonic generation for refresh(): a refresh only applies its
-  // snapshot while no newer refresh — or live snapshot event — has
-  // already applied a newer one, so two refreshes resolving out of
-  // order can never leave the older snapshot on screen (e.g. two
-  // post-vote refreshes where the second vote's refresh lands first).
-  // The last applied snapshot is kept so a superseded refresh can hand
-  // it back instead of null: a newer request failing must not discard
-  // a usable older response, and a caller waiting on a post-change
-  // refresh still sees the fresh state.
+  // snapshot while no newer refresh has already applied a newer one,
+  // so two refreshes resolving out of order can never leave the older
+  // snapshot on screen (e.g. two post-vote refreshes where the second
+  // vote's refresh lands first). The last applied snapshot is kept so
+  // a superseded refresh can hand it back instead of null: a newer
+  // request failing must not discard a usable older response, and a
+  // caller waiting on a post-change refresh still sees the fresh state.
   const refreshSeq = useRef(0);
   const appliedSeq = useRef(0);
   const appliedSnapshot = useRef<Snapshot | null>(null);
@@ -212,9 +211,11 @@ export function useTau(): UseTauResult {
     const current = snapshotRef.current;
     if (event.type === "snapshot") {
       const snap = (event as { snapshot: Snapshot }).snapshot;
-      // A live snapshot supersedes every refresh already in flight:
-      // their responses may predate it and must not overwrite it.
-      appliedSeq.current = refreshSeq.current;
+      // Record it as the latest applied snapshot, but do not obsolete
+      // in-flight refreshes: a delayed socket frame may predate a
+      // mutation (e.g. a group join) whose post-change refresh already
+      // started, and discarding that refresh would lose the newer
+      // state with no live event or fallback poll to restore it.
       appliedSnapshot.current = snap;
       setSnapshot(snap);
       return;
@@ -254,10 +255,9 @@ export function useTau(): UseTauResult {
     const groupsSeqAtStart = groupsSeq.current;
     try {
       const snap = await getStatus();
-      // A newer refresh (or live snapshot) already applied: this stale
-      // response must not overwrite it — hand back the applied snapshot
-      // instead, so a caller waiting on this refresh still sees the
-      // fresh state.
+      // A newer refresh already applied: this stale response must not
+      // overwrite it — hand back the applied snapshot instead, so a
+      // caller waiting on this refresh still sees the fresh state.
       if (seq <= appliedSeq.current) return appliedSnapshot.current;
       let next = snap;
       if (groupsSeq.current !== groupsSeqAtStart) {

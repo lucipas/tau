@@ -410,6 +410,69 @@ describe("useTau live socket", () => {
     expect(result.current.messages[0]?.text).toBe("two");
   });
 
+  it("a delayed pre-join socket snapshot does not discard the post-join refresh", async () => {
+    const group: Group = {
+      id: "g".repeat(32),
+      name: "crew",
+      members: [],
+      created_at: 900,
+      topic: "",
+      created_by_me: true,
+      can_leave: false,
+      ignored: false,
+    };
+    const statusCalls: Array<{ resolve: (value: Response) => void }> = [];
+    const snapResponse = (groups: Group[]) =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(makeSnapshot({ groups })),
+      }) as Response;
+    fetchImpl = () => {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((r) => {
+        resolve = r;
+      });
+      statusCalls.push({ resolve });
+      return promise;
+    };
+    const { result } = renderHook(() => useTau());
+    const ws = FakeWebSocket.instances[0];
+    await act(async () => {
+      ws.open();
+    });
+    // The mount refresh lands with the pre-join snapshot.
+    await waitFor(() => expect(statusCalls).toHaveLength(1));
+    await act(async () => {
+      statusCalls[0].resolve(snapResponse([]));
+    });
+    await waitFor(() => expect(result.current.messages).toHaveLength(1));
+    expect(result.current.groups).toHaveLength(0);
+
+    // The join completes and its refresh starts...
+    let postJoin: Promise<Snapshot | null>;
+    act(() => {
+      postJoin = result.current.refresh();
+    });
+    await waitFor(() => expect(statusCalls).toHaveLength(2));
+    // ...but a delayed socket frame carrying the pre-join snapshot
+    // arrives before the refresh resolves.
+    await act(async () => {
+      ws.receive({ type: "snapshot", snapshot: makeSnapshot({ groups: [] }) });
+    });
+    expect(result.current.groups).toHaveLength(0);
+    // The post-join refresh must still apply: the frame's arrival is
+    // no proof its snapshot is newer than the refresh's.
+    let postJoinResult: Snapshot | null | undefined;
+    await act(async () => {
+      statusCalls[1].resolve(snapResponse([group]));
+      postJoinResult = await postJoin;
+    });
+    expect(postJoinResult?.groups).toHaveLength(1);
+    expect(result.current.groups).toHaveLength(1);
+    expect(result.current.groups[0].id).toBe(group.id);
+  });
+
   it("falls back to REST when WebSocket is unavailable", async () => {
     vi.unstubAllGlobals();
     vi.stubGlobal(
