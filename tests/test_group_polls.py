@@ -612,6 +612,27 @@ def test_dm_tally_multiple_poll_counts_every_selected_option():
     assert [v["options"] for v in tally["voters"]] == [[1], [0, 1]]
 
 
+def test_dm_tally_multiple_poll_keeps_declared_first_choice():
+    # A peer may send an unsorted set; the declared option is its
+    # first choice, not the lowest selected index.
+    poll = _dm_poll(poll_multiple=True)
+    messages = [
+        poll,
+        _dm_vote(poll, BOB, 1, 1001.0, 2, options=[1, 0]),
+    ]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [1, 1]
+    assert tally["voters"] == [
+        {
+            "author": BOB,
+            "name": "cdcdcdcd",
+            "option": 1,
+            "options": [0, 1],
+            "voted_at": 1001.0,
+        }
+    ]
+
+
 def test_dm_tally_multiple_poll_tracks_own_vote_as_list():
     poll = _dm_poll(sender=BOB, direction="in", peer=BOB, poll_multiple=True)
     messages = [poll, _dm_vote(poll, OWN, 0, 1001.0, 2, options=[0, 1])]
