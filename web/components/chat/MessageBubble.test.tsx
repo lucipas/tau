@@ -159,6 +159,29 @@ describe("MessageBubble", () => {
     expect(onVotePoll).toHaveBeenCalledWith(expect.objectContaining({ id: 10 }), 1);
   });
 
+  it("toggles options on a multiple-choice DM poll and sends the set", () => {
+    const onVotePoll = vi.fn();
+    render(
+      <MessageBubble
+        message={makeMessage({
+          id: 11,
+          text: "Which days?",
+          poll_options: ["Saturday", "Sunday"],
+          poll: { options: ["Saturday", "Sunday"], counts: [1, 1], total: 1, closed: false, multiple: true, voters: [], my_vote: [0] },
+        })}
+        onVotePoll={onVotePoll}
+        now={1700000060}
+      />,
+    );
+    expect(screen.getByText(/multiple choice/)).toBeTruthy();
+    // Adding Sunday sends the full set; removing Saturday sends the
+    // rest — the Sunday just added, not an empty withdrawal.
+    fireEvent.click(screen.getByText("Sunday"));
+    expect(onVotePoll).toHaveBeenCalledWith(expect.objectContaining({ id: 11 }), [0, 1]);
+    fireEvent.click(screen.getByText("Saturday"));
+    expect(onVotePoll).toHaveBeenCalledWith(expect.objectContaining({ id: 11 }), [1]);
+  });
+
   it("renders a location pin with an open-in-maps link", () => {
     render(
       <MessageBubble

@@ -368,16 +368,19 @@ def _dm_poll(**kwargs):
     return _dm_record(**kwargs)
 
 
-def _dm_vote(poll, voter, option, sent_at, seq):
+def _dm_vote(poll, voter, option, sent_at, seq, options=None):
     identity = poll_identity(poll, OWN)
     assert identity is not None
+    vote = {"target": {"author": identity[0], "sent_at": identity[1]}, "option": option}
+    if options is not None:
+        vote["options"] = options
     return _dm_record(
         text=f"voted: {identity}",
         sender=voter,
         direction="in" if voter != OWN else "out",
         sent_at=sent_at,
         seq=seq,
-        poll_vote={"target": {"author": identity[0], "sent_at": identity[1]}, "option": option},
+        poll_vote=vote,
     )
 
 
@@ -592,3 +595,57 @@ def test_attach_dm_tallies_leaves_votes_untouched():
     assert messages[0]["poll"]["counts"] == [0, 0]
     assert "poll" not in messages[1]
     assert "poll" not in messages[2]
+
+def test_dm_tally_multiple_poll_counts_every_selected_option():
+    poll = _dm_poll(poll_multiple=True)
+    messages = [
+        poll,
+        _dm_vote(poll, BOB, 0, 1001.0, 2, options=[0, 1]),
+        _dm_vote(poll, OWN, 1, 1002.0, 3, options=[1]),
+    ]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["multiple"] is True
+    assert tally["counts"] == [1, 2]
+    assert tally["total"] == 2
+    assert tally["my_vote"] == [1]
+    # Newest vote first; each voter stands for their full set.
+    assert [v["options"] for v in tally["voters"]] == [[1], [0, 1]]
+
+
+def test_dm_tally_multiple_poll_tracks_own_vote_as_list():
+    poll = _dm_poll(sender=BOB, direction="in", peer=BOB, poll_multiple=True)
+    messages = [poll, _dm_vote(poll, OWN, 0, 1001.0, 2, options=[0, 1])]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["my_vote"] == [0, 1]
+    assert tally["counts"] == [1, 1]
+    assert tally["total"] == 1
+
+
+def test_dm_tally_multiple_poll_falls_back_to_single_option():
+    # A vote from a peer that predates multiple polls carries no
+    # options set; it still counts its one choice.
+    poll = _dm_poll(poll_multiple=True)
+    messages = [poll, _dm_vote(poll, BOB, 1, 1001.0, 2)]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [0, 1]
+    assert tally["voters"][0]["options"] == [1]
+
+
+def test_dm_tally_multiple_poll_rejects_malformed_option_set():
+    # A stored vote whose options set carries an out-of-range member
+    # counts only its single option, not the surviving subset: the
+    # whole set is unusable, so it falls back to `option`.
+    poll = _dm_poll(poll_multiple=True)
+    messages = [poll, _dm_vote(poll, BOB, 0, 1001.0, 2, options=[0, 1, 99])]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [1, 0]
+    assert tally["voters"][0]["options"] == [0]
+
+
+def test_dm_tally_single_poll_ignores_options_set():
+    poll = _dm_poll()
+    messages = [poll, _dm_vote(poll, BOB, 0, 1001.0, 2, options=[0, 1])]
+    tally = dm_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["multiple"] is False
+    assert tally["counts"] == [1, 0]
+    assert tally["voters"][0]["options"] == [0]

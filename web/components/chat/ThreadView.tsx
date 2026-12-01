@@ -36,7 +36,7 @@ export interface ThreadViewProps {
   /** Snooze a received message; undefined hides the snooze action. */
   onSnooze?: (message: ChatMessage, inSeconds: number) => void;
   /** Voting/closing a poll; undefined disables voting in the bubble. */
-  onVotePoll?: (message: ChatMessage, option: number) => void;
+  onVotePoll?: (message: ChatMessage, option: number | number[]) => Promise<boolean> | void;
   onClosePoll?: (message: ChatMessage) => void;
   /** Add the peer from a received contact card to the registry. */
   onAddPeer?: (message: ChatMessage) => Promise<void> | void;
@@ -185,6 +185,7 @@ export default function ThreadView({
         editing={editing}
         onCancelEdit={() => onEditingChange?.(null)}
         allowPoll
+        allowMultiplePoll
         // Locked for new posts, but an edit of your own earlier message
         // still goes through — the send path allows it, and the composer
         // is the edit's only submit button.

@@ -366,8 +366,10 @@ class FakeNode:
         contact=None,
         beacon=None,
         poll_options=None,
+        poll_multiple=None,
         poll_vote=None,
         poll_close=None,
+        poll_unvote=None,
     ):
         self.sent.append((peer.name, text, in_reply_to))
         self.last_expires_at = expires_at
@@ -377,8 +379,10 @@ class FakeNode:
         self.last_contact = contact
         self.last_beacon = beacon
         self.last_poll_options = poll_options
+        self.last_poll_multiple = poll_multiple
         self.last_poll_vote = poll_vote
         self.last_poll_close = poll_close
+        self.last_poll_unvote = poll_unvote
         # A distinct wire id per send, like the real node's generated id.
         wire_id = f"{len(self.sent):032d}"
         return {
@@ -19953,11 +19957,13 @@ def test_messages_overlays_group_poll_tally(bridge, node):
         "counts": [0, 1],
         "total": 1,
         "closed": False,
+        "multiple": False,
         "voters": [
             {
                 "author": CAROL_HASH,
                 "name": "carol",
                 "option": 1,
+                "options": [1],
                 "voted_at": 110.0,
             }
         ],
@@ -20195,7 +20201,7 @@ def test_group_poll_close_endpoint_refuses_close_recorded_under_successor_id(
     assert "already closed" in payload["error"]["message"]
 
 
-def _seed_dm_poll(node, bridge, *, author=PEER_HASH, close=False, unvote=False):
+def _seed_dm_poll(node, bridge, *, author=PEER_HASH, close=False, unvote=False, multiple=False):
     """A DM poll in the node inbox and the console history.
 
     Alice (``PEER_HASH``) asks "Tea or coffee?" at sent time 100;
@@ -20213,6 +20219,8 @@ def _seed_dm_poll(node, bridge, *, author=PEER_HASH, close=False, unvote=False):
         "id": "wire-dm-poll",
         "poll_options": ["Tea", "Coffee"],
     }
+    if multiple:
+        poll["poll_multiple"] = True
     node.inbox.append(dict(poll))
     bridge.record_inbound(dict(poll), publish=False)
     vote = {
@@ -20267,11 +20275,13 @@ def test_messages_overlays_dm_poll_tally(bridge, node):
         "counts": [0, 1],
         "total": 1,
         "closed": False,
+        "multiple": False,
         "voters": [
             {
                 "author": PEER_HASH,
                 "name": "alice",
                 "option": 1,
+                "options": [1],
                 "voted_at": 110.0,
             }
         ],
@@ -20320,6 +20330,42 @@ def test_dm_send_with_poll_options_posts_poll(bridge, node):
     assert node.last_poll_options == ["Tea", "Coffee"]
     assert node.last_poll_vote is None
     assert node.last_poll_close is None
+
+
+def test_dm_send_with_poll_multiple_posts_multiple_poll(bridge, node):
+    status, _, payload = _json(
+        bridge,
+        "/api/messages",
+        method="POST",
+        body={
+            "to": "alice",
+            "text": "Tea or coffee?",
+            "poll_options": ["Tea", "Coffee"],
+            "poll_multiple": True,
+        },
+    )
+    assert status == 200
+    assert node.last_poll_options == ["Tea", "Coffee"]
+    assert node.last_poll_multiple is True
+    assert payload["message"]["poll_multiple"] is True
+
+
+def test_dm_send_rejects_non_boolean_poll_multiple(bridge, node):
+    # A JSON string is truthy, so passing it through would create a
+    # multiple-choice poll from `"poll_multiple": "false"`.
+    status, _, payload = _json(
+        bridge,
+        "/api/messages",
+        method="POST",
+        body={
+            "to": "alice",
+            "text": "Tea or coffee?",
+            "poll_options": ["Tea", "Coffee"],
+            "poll_multiple": "false",
+        },
+    )
+    assert status == 400
+    assert "must be a boolean" in payload["error"]["message"]
 
 
 PIN = {"lat": 34.05, "lon": -83.88, "name": "Rock Springs Park"}
@@ -20568,6 +20614,90 @@ def test_dm_poll_vote_endpoint_refuses_closed_poll(bridge, node):
     )
     assert status == 400
     assert "closed" in payload["error"]["message"]
+
+
+def test_dm_poll_vote_endpoint_votes_for_several_options(bridge, node):
+    _seed_dm_poll(node, bridge, multiple=True)
+    status, _, payload = _json(
+        bridge,
+        "/api/dm/vote",
+        method="POST",
+        body={"to": "alice", "poll": "wire-dm-poll", "option": [1, 2]},
+    )
+    assert status == 200
+    assert node.sent[-1][1] == "voted: Tea, Coffee"
+    assert node.last_poll_vote == {
+        "target": {"author": PEER_HASH, "sent_at": 100.0},
+        "option": 0,
+        "options": [0, 1],
+    }
+    # A single-choice poll refuses several options.
+    single = {
+        "from": "alice",
+        "destination": PEER_HASH,
+        "text": "Tea or coffee?",
+        "kind": "chat",
+        "sent_at": 200.0,
+        "received_at": 201.0,
+        "id": "wire-dm-poll-single",
+        "poll_options": ["Tea", "Coffee"],
+    }
+    node.inbox.append(dict(single))
+    with pytest.raises(ValueError, match="one option"):
+        bridge.send_dm_poll_vote("alice", "wire-dm-poll-single", ["Tea", "Coffee"])
+    # An empty set withdraws the standing vote.
+    node.inbox.append(
+        {
+            "from": "tester",
+            "destination": PEER_HASH,
+            "text": "voted: Tea, Coffee",
+            "kind": "chat",
+            "direction": "out",
+            "leg_sent_at": 101.0,
+            "sent_at": 101.0,
+            "received_at": 101.0,
+            "id": "wire-dm-own-vote",
+            "poll_vote": {
+                "target": {"author": PEER_HASH, "sent_at": 100.0},
+                "option": 0,
+                "options": [0, 1],
+            },
+        }
+    )
+    bridge.send_dm_poll_vote("alice", "wire-dm-poll", [])
+    assert node.sent[-1][1] == "withdrew vote"
+    assert node.last_poll_unvote == {"author": PEER_HASH, "sent_at": 100.0}
+
+
+def test_dm_poll_unvote_endpoint_withdraws_vote(bridge, node):
+    _seed_dm_poll(node, bridge, multiple=True)
+    node.inbox.append(
+        {
+            "from": "tester",
+            "destination": PEER_HASH,
+            "text": "voted: Tea, Coffee",
+            "kind": "chat",
+            "direction": "out",
+            "leg_sent_at": 101.0,
+            "sent_at": 101.0,
+            "received_at": 101.0,
+            "id": "wire-dm-own-vote",
+            "poll_vote": {
+                "target": {"author": PEER_HASH, "sent_at": 100.0},
+                "option": 0,
+                "options": [0, 1],
+            },
+        }
+    )
+    status, _, payload = _json(
+        bridge,
+        "/api/dm/unvote",
+        method="POST",
+        body={"to": "alice", "poll": "wire-dm-poll"},
+    )
+    assert status == 200
+    assert node.sent[-1][1] == "withdrew vote"
+    assert node.last_poll_unvote == {"author": PEER_HASH, "sent_at": 100.0}
 
 
 def test_dm_poll_close_endpoint_requires_creator(bridge, node):

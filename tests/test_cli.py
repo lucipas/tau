@@ -10093,7 +10093,7 @@ def _seed_group_poll_conversation(tmp_path, *, close=False):
     return data_dir, group
 
 
-def _seed_dm_poll_conversation(tmp_path, *, close=False, own_vote=False):
+def _seed_dm_poll_conversation(tmp_path, *, close=False, own_vote=False, multiple=False):
     """A DM with alice: one poll from her, one vote, maybe a close."""
     from tau.peers import PeerRegistry
 
@@ -10110,19 +10110,20 @@ def _seed_dm_poll_conversation(tmp_path, *, close=False, own_vote=False):
     )
     registry.save()
     inbox = Inbox(config.inbox_path)
-    inbox.append(
-        {
-            "from": "alice",
-            "destination": peer_hash,
-            "text": "which day?",
-            "sent_at": 1000.0,
-            "received_at": 1001.0,
-            "id": "p" * 32,
-            "kind": "chat",
-            "direction": "in",
-            "poll_options": ["Saturday", "Sunday"],
-        }
-    )
+    poll_record = {
+        "from": "alice",
+        "destination": peer_hash,
+        "text": "which day?",
+        "sent_at": 1000.0,
+        "received_at": 1001.0,
+        "id": "p" * 32,
+        "kind": "chat",
+        "direction": "in",
+        "poll_options": ["Saturday", "Sunday"],
+    }
+    if multiple:
+        poll_record["poll_multiple"] = True
+    inbox.append(poll_record)
     inbox.append(
         {
             "from": "alice",
@@ -10183,7 +10184,15 @@ def test_parser_dm_poll_vote_close_poll():
     args = parser.parse_args(["vote", "--to", "alice", "pppp", "2"])
     assert args.func is cli.cmd_vote
     assert args.poll == "pppp"
-    assert args.option == "2"
+    assert args.option == ["2"]
+    # Several options parse as a list for a multiple-choice vote.
+    args = parser.parse_args(["vote", "--to", "alice", "pppp", "1", "2"])
+    assert args.option == ["1", "2"]
+    args = parser.parse_args(
+        ["send", "--to", "alice", "which days?", "--poll-options", "Sat", "Sun", "--multiple"]
+    )
+    assert args.func is cli.cmd_send
+    assert args.multiple is True
     args = parser.parse_args(["unvote", "--to", "alice", "pppp"])
     assert args.func is cli.cmd_unvote
     assert args.poll == "pppp"
@@ -10230,6 +10239,55 @@ def test_dm_send_posts_poll_options(tmp_path, capsys, monkeypatch):
     assert node.send_kwargs[0]["poll_options"] == ["Saturday", "Sunday"]
     assert node.send_kwargs[0]["poll_vote"] is None
     assert "which day?" in capsys.readouterr().out
+
+
+def test_dm_send_posts_poll_multiple(tmp_path, capsys, monkeypatch):
+    data_dir = _init_node(tmp_path, "node", "bob")
+    capsys.readouterr()
+    monkeypatch.setattr(cli, "TauNode", _FakeSendNode)
+    _FakeSendNode.instances.clear()
+    _FakeSendNode.behaviour = {}
+    code = cli.main(
+        [
+            "send",
+            "--data-dir",
+            str(data_dir),
+            "--to",
+            "alice",
+            "which days?",
+            "--poll-options",
+            "Saturday",
+            "Sunday",
+            "--multiple",
+        ]
+    )
+    assert code == 0
+    node = _FakeSendNode.instances[0]
+    assert len(node.send_kwargs) == 1
+    assert node.send_kwargs[0]["poll_options"] == ["Saturday", "Sunday"]
+    assert node.send_kwargs[0]["poll_multiple"] is True
+
+
+def test_dm_send_rejects_multiple_without_poll_options(tmp_path, capsys, monkeypatch):
+    data_dir = _init_node(tmp_path, "node", "bob")
+    capsys.readouterr()
+    monkeypatch.setattr(cli, "TauNode", _FakeSendNode)
+    _FakeSendNode.instances.clear()
+    _FakeSendNode.behaviour = {}
+    code = cli.main(
+        [
+            "send",
+            "--data-dir",
+            str(data_dir),
+            "--to",
+            "alice",
+            "plain chat",
+            "--multiple",
+        ]
+    )
+    assert code == 2
+    assert "--multiple needs --poll-options" in capsys.readouterr().err
+    assert _FakeSendNode.instances == []
 
 
 def test_dm_send_rejects_one_option(tmp_path, capsys, monkeypatch):
@@ -10284,6 +10342,38 @@ def test_dm_vote_accepts_option_text(tmp_path, capsys, monkeypatch):
     assert code == 0
     node = _FakeSendNode.instances[0]
     assert node.send_kwargs[0]["poll_vote"]["option"] == 0
+
+
+def test_dm_vote_sends_several_options_on_multiple_poll(tmp_path, capsys, monkeypatch):
+    data_dir, peer_hash = _seed_dm_poll_conversation(tmp_path, multiple=True)
+    monkeypatch.setattr(cli, "TauNode", _FakeSendNode)
+    _FakeSendNode.instances.clear()
+    _FakeSendNode.behaviour = {}
+    code = cli.main(
+        ["vote", "--data-dir", str(data_dir), "--to", "alice", "pppp", "1", "2"]
+    )
+    assert code == 0
+    node = _FakeSendNode.instances[0]
+    assert len(node.send_kwargs) == 1
+    assert node.send_kwargs[0]["poll_vote"] == {
+        "target": {"author": peer_hash, "sent_at": 1000.0},
+        "option": 0,
+        "options": [0, 1],
+    }
+    assert "voted for 'Saturday', 'Sunday'" in capsys.readouterr().out
+
+
+def test_dm_vote_rejects_several_options_on_single_poll(tmp_path, capsys, monkeypatch):
+    data_dir, peer_hash = _seed_dm_poll_conversation(tmp_path)
+    monkeypatch.setattr(cli, "TauNode", _FakeSendNode)
+    _FakeSendNode.instances.clear()
+    _FakeSendNode.behaviour = {}
+    code = cli.main(
+        ["vote", "--data-dir", str(data_dir), "--to", "alice", "pppp", "1", "2"]
+    )
+    assert code == 2
+    assert "takes one option" in capsys.readouterr().err
+    assert _FakeSendNode.instances == []
 
 
 def test_dm_vote_rejects_closed_poll_and_bad_option(

@@ -625,6 +625,7 @@ def encode_group_message(
     expires_at: Optional[float] = None,
     edited_at: Optional[float] = None,
     poll_options: Optional[List[str]] = None,
+    poll_multiple: Optional[bool] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
     poll_unvote: Optional[Dict[str, Any]] = None,
@@ -676,7 +677,12 @@ def encode_group_message(
     ``poll_options`` makes this message a poll: the text is the
     question and the options ride alongside it (validated structurally
     here; the 2-8 distinct, normalised rule is enforced where a poll
-    is created).  ``poll_vote`` casts a vote for one option of the
+    is created).  ``poll_multiple`` marks that poll multiple-choice:
+    voters may pick several options, and a vote then carries the
+    full set in ``options`` beside the first choice in ``option``
+    (see :func:`clean_group_poll_vote`) — a peer that predates
+    multiple polls ignores the flag and counts the one choice.
+    ``poll_vote`` casts a vote for one option of the
     poll its target names, ``poll_close`` closes that poll, and
     ``poll_unvote`` withdraws the sender's standing vote on that
     poll — the text of any of them still reads as a plain message on
@@ -784,6 +790,8 @@ def encode_group_message(
             payload["edited_at"] = edited_value
     if cleaned_options is not None:
         payload["poll_options"] = cleaned_options
+    if cleaned_options is not None and poll_multiple:
+        payload["poll_multiple"] = True
     if cleaned_vote is not None:
         payload["poll_vote"] = cleaned_vote
     if cleaned_close is not None:
@@ -946,6 +954,12 @@ def parse_group_message(raw: Any) -> Dict[str, Any]:
         "expires_at": _clean_expires_at(payload.get("expires_at")),
         "edited_at": edited_at,
         "poll_options": parsed_options,
+        "poll_multiple": (
+            True
+            if parsed_options is not None
+            and payload.get("poll_multiple") is True
+            else None
+        ),
         "poll_vote": parsed_vote,
         "poll_close": parsed_close,
         "poll_unvote": parsed_unvote,
@@ -1042,15 +1056,56 @@ def clean_group_poll_unvote(value: Any) -> Dict[str, Any]:
     return unvote
 
 
+def _clean_group_poll_vote_options(value: Any) -> List[int]:
+    """Validate a multiple-choice vote's option set.
+
+    A non-empty list of distinct non-negative indices, at most as
+    many as a poll can hold options (8).  The range against the
+    poll's own options is checked where the vote is tallied, like
+    the single ``option`` — this only pins the shape.
+    """
+    if not isinstance(value, list) or not value:
+        raise ProtocolError("poll vote options must be a non-empty list")
+    if len(value) > 8:
+        raise ProtocolError("poll vote options must list at most 8 options")
+    cleaned: List[int] = []
+    seen = set()
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ProtocolError(
+                "poll vote options must be non-negative integers"
+            )
+        if item in seen:
+            raise ProtocolError("poll vote options must be distinct")
+        seen.add(item)
+        cleaned.append(item)
+    return cleaned
+
+
 def clean_group_poll_vote(value: Any) -> Dict[str, Any]:
-    """Validate a group-poll vote: its poll target plus an option index."""
+    """Validate a group-poll vote: its poll target plus an option index.
+
+    A multiple-choice vote also carries ``options``: the full set of
+    chosen indices (distinct, non-empty, at most 8).  ``option``
+    stays required and carries the first choice, so a peer that
+    predates multiple polls still validates the vote, hides it as a
+    vote, and counts one choice; a current peer tallies the full set
+    on a multiple poll.  ``options`` must include ``option``.
+    """
     if not isinstance(value, dict):
         raise ProtocolError("poll vote must be an object")
     target = clean_group_poll_target(value.get("target"))
     option = value.get("option")
     if isinstance(option, bool) or not isinstance(option, int) or option < 0:
         raise ProtocolError("poll vote option must be a non-negative integer")
-    return {"target": target, "option": option}
+    cleaned: Dict[str, Any] = {"target": target, "option": option}
+    options = value.get("options")
+    if options is not None:
+        cleaned_options = _clean_group_poll_vote_options(options)
+        if option not in cleaned_options:
+            raise ProtocolError("poll vote options must include the option")
+        cleaned["options"] = cleaned_options
+    return cleaned
 
 
 def _clean_group_poll_target_or_none(value: Any) -> Optional[Dict[str, Any]]:
@@ -2135,6 +2190,7 @@ def encode_message(
     beacon: Optional[Dict[str, Any]] = None,
     contact: Optional[Dict[str, Any]] = None,
     poll_options: Optional[List[str]] = None,
+    poll_multiple: Optional[bool] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
     poll_unvote: Optional[Dict[str, Any]] = None,
@@ -2162,8 +2218,13 @@ def encode_message(
     ``poll_options`` makes this message a poll, exactly like a group
     poll: the text is the question and the options ride alongside it
     (validated structurally here; the 2-8 distinct, normalised rule
-    is enforced where a poll is created).  ``poll_vote`` casts a vote
-    for one option of the poll its target names, ``poll_close``
+    is enforced where a poll is created).  ``poll_multiple`` marks
+    that poll multiple-choice: voters may pick several options, and
+    a vote then carries the full set in ``options`` beside the first
+    choice in ``option`` (see :func:`clean_group_poll_vote`) — a
+    peer that predates multiple polls ignores the flag and counts
+    the one choice.  ``poll_vote`` casts a vote for one option of the
+    poll its target names, ``poll_close``
     closes that poll, and ``poll_unvote`` withdraws a vote on it —
     the text of any still reads as a plain
     message on a client that predates polls.  Only one of the four
@@ -2208,6 +2269,8 @@ def encode_message(
         payload["in_reply_to"] = reply_to
     if cleaned_options is not None:
         payload["poll_options"] = cleaned_options
+    if cleaned_options is not None and poll_multiple:
+        payload["poll_multiple"] = True
     if cleaned_vote is not None:
         payload["poll_vote"] = cleaned_vote
     if cleaned_close is not None:
@@ -2271,6 +2334,12 @@ def parse_message(raw: Any) -> Dict[str, Any]:
         "expires_at": _clean_expires_at(payload.get("expires_at")),
         "in_reply_to": clean_in_reply_to(payload.get("in_reply_to")),
         "poll_options": parsed_options,
+        "poll_multiple": (
+            True
+            if parsed_options is not None
+            and payload.get("poll_multiple") is True
+            else None
+        ),
         "poll_vote": parsed_vote,
         "poll_close": parsed_close,
         "poll_unvote": parsed_unvote,

@@ -1115,3 +1115,64 @@ describe("ChatSection ignored groups", () => {
     expect(screen.queryByText("crew history")).toBeNull();
   });
 });
+
+describe("ChatSection DM poll votes", () => {
+  function dmVoteBodies() {
+    const fetchMock = vi.mocked(global.fetch);
+    return fetchMock.mock.calls
+      .filter(([input]) => String(input).includes("/api/dm/vote"))
+      .map(([, init]) => JSON.parse(String(init?.body ?? "{}")));
+  }
+
+  it("votes a multiple-choice DM set with 1-based numbers", async () => {
+    window.location.hash = `#chat?peer=${PEER_HASH}`;
+    render(
+      <TauContext.Provider
+        value={fakeTau({
+          peers: [makePeer({ destination: PEER_HASH, name: "Alice" })],
+          messages: [
+            makeMessage({
+              id: 7,
+              wire_id: "wire-poll",
+              peer: PEER_HASH,
+              peer_name: "Alice",
+              text: "Tea or coffee?",
+              poll_options: ["Tea", "Coffee"],
+              poll_multiple: true,
+              poll: {
+                options: ["Tea", "Coffee"],
+                counts: [0, 0],
+                total: 0,
+                closed: false,
+                multiple: true,
+                voters: [],
+                my_vote: null,
+              },
+            }),
+          ],
+        })}
+      >
+        <ChatSection />
+      </TauContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByText("Tea")).toBeTruthy());
+    fireEvent.click(screen.getByText("Tea"));
+    await waitFor(() =>
+      expect(dmVoteBodies()).toContainEqual({
+        to: PEER_HASH,
+        poll: "wire-poll",
+        option: [1],
+      }),
+    );
+    // The snapshot has not refreshed yet, so the second click builds
+    // on the pending set and sends the full set, not just Coffee.
+    fireEvent.click(screen.getByText("Coffee"));
+    await waitFor(() =>
+      expect(dmVoteBodies()).toContainEqual({
+        to: PEER_HASH,
+        poll: "wire-poll",
+        option: [1, 2],
+      }),
+    );
+  });
+});

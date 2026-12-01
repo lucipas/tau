@@ -18,6 +18,7 @@ from tau.protocol import (
     clean_contact,
     clean_group_poll_unvote,
     clean_group_poll_unvote_op,
+    clean_group_poll_vote,
     clean_location,
     decode,
     derive_group_id,
@@ -348,6 +349,66 @@ def test_message_roundtrip_with_beacon():
     )
     assert dropped["location"] is None
     assert dropped["text"] == "hi"
+
+
+def test_dm_poll_vote_accepts_multiple_options():
+    target = {"author": "ab" * 16, "sent_at": 1000.0}
+    assert clean_group_poll_vote(
+        {"target": target, "option": 0, "options": [0, 1]}
+    ) == {"target": target, "option": 0, "options": [0, 1]}
+    # A single vote is unchanged.
+    assert clean_group_poll_vote({"target": target, "option": 1}) == {
+        "target": target,
+        "option": 1,
+    }
+    # The set must include the option, be distinct, non-empty, and
+    # no larger than a poll's option list.
+    with pytest.raises(ProtocolError):
+        clean_group_poll_vote({"target": target, "option": 0, "options": [1]})
+    with pytest.raises(ProtocolError):
+        clean_group_poll_vote({"target": target, "option": 0, "options": [0, 0]})
+    with pytest.raises(ProtocolError):
+        clean_group_poll_vote({"target": target, "option": 0, "options": []})
+    with pytest.raises(ProtocolError):
+        clean_group_poll_vote(
+            {"target": target, "option": 0, "options": list(range(9))}
+        )
+
+
+def test_message_roundtrip_with_multiple_poll():
+    data = encode_message(
+        "which days?",
+        message_id="b" * 32,
+        poll_options=["Saturday", "Sunday"],
+        poll_multiple=True,
+    )
+    parsed = parse_message(data)
+    assert parsed["poll_options"] == ["Saturday", "Sunday"]
+    assert parsed["poll_multiple"] is True
+    # Without the flag the poll reads single-choice.
+    data = encode_message(
+        "which day?",
+        message_id="c" * 32,
+        poll_options=["Saturday", "Sunday"],
+    )
+    assert parse_message(data)["poll_multiple"] is None
+    # The flag never rides without options, on either side of the wire.
+    data = encode_message("plain chat", message_id="d" * 32, poll_multiple=True)
+    assert parse_message(data)["poll_multiple"] is None
+
+
+def test_message_roundtrip_with_multiple_vote():
+    vote = {
+        "target": {"author": "ab" * 16, "sent_at": 1000.0},
+        "option": 0,
+        "options": [0, 1],
+    }
+    data = encode_message(
+        "voted: Saturday, Sunday",
+        message_id="b" * 32,
+        poll_vote=vote,
+    )
+    assert parse_message(data)["poll_vote"] == vote
 
 
 def test_group_message_roundtrip_with_location():
