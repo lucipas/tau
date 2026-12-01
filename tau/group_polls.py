@@ -398,11 +398,16 @@ def _poll_tally(
             chosen = _standing_vote_options(vote, options, multiple)
             if chosen is None:
                 continue
+            # The vote's declared option is its first choice; the
+            # sorted set only orders the counting, so keep the
+            # declared one when it is part of the set.
+            declared = vote.get("option")
+            first = declared if declared in chosen else chosen[0]
             standing[voter] = {
                 "_key": key,
                 "author": voter,
                 "name": str(record.get("from") or ""),
-                "option": chosen[0],
+                "option": first,
                 "options": chosen,
                 "voted_at": sent_at,
             }
