@@ -139,12 +139,13 @@ dropped, never stored, never re-gossipped.
 Polls are ordinary messages with one extra field: a poll carries
 ``poll_options`` (the question is the text), a vote carries
 ``poll_vote`` (the poll's author plus ``created_at`` and the chosen
-option index), and a close carries ``poll_close`` (the same target).
+option index), a close carries ``poll_close`` (the same target), and
+an unvote carries ``poll_unvote`` (the same target again).
 The extra field is covered by the message hash when present, so a
 relay cannot strip or swap it without breaking the signature, and
-votes and closes flow through the same feed, post and sync paths as
+votes, unvotes and closes flow through the same feed, post and sync paths as
 chat — tallies are derived from stored messages (see
-:mod:`tau.channel_polls`), and vote/close records are hidden from
+:mod:`tau.channel_polls`), and vote/unvote/close records are hidden from
 listings by the callers that render them.
 
 A channel also carries one topic: a short signed record saying what
@@ -288,9 +289,9 @@ MAX_CHANNEL_EXPIRE_SECONDS = MAX_MAIL_TTL
 
 # Poll fields ride on the message and are covered by the hash when
 # present (see _canonical_body): a poll carries poll_options, a vote
-# carries poll_vote, a close carries poll_close — at most one per
-# message, like a group poll.
-POLL_FIELDS = ("poll_options", "poll_vote", "poll_close")
+# carries poll_vote, a close carries poll_close, an unvote carries
+# poll_unvote — at most one per message, like a group poll.
+POLL_FIELDS = ("poll_options", "poll_vote", "poll_close", "poll_unvote")
 
 # Fields covered by the topic hash: the same shape as a message,
 # minus the display name (a topic is metadata, not a post) and with
@@ -351,6 +352,7 @@ _MESSAGE_COLUMNS = (
     "poll_options",
     "poll_vote",
     "poll_close",
+    "poll_unvote",
     "reply_to",
     "location",
     "contact",
@@ -574,10 +576,17 @@ def _normalize_message(mesg: Dict[str, Any], *, now: Optional[float] = None) -> 
     poll_options = mesg.get("poll_options")
     poll_vote = mesg.get("poll_vote")
     poll_close = mesg.get("poll_close")
-    if sum(field is not None for field in (poll_options, poll_vote, poll_close)) > 1:
+    poll_unvote = mesg.get("poll_unvote")
+    if (
+        sum(
+            field is not None
+            for field in (poll_options, poll_vote, poll_close, poll_unvote)
+        )
+        > 1
+    ):
         raise ChannelError(
             "a channel message can carry only one of poll_options, "
-            "poll_vote, poll_close"
+            "poll_vote, poll_close, poll_unvote"
         )
     cleaned_options: Optional[List[str]] = None
     if poll_options is not None:
@@ -597,6 +606,12 @@ def _normalize_message(mesg: Dict[str, Any], *, now: Optional[float] = None) -> 
             cleaned_close = clean_group_poll_target(poll_close)
         except ProtocolError as exc:
             raise ChannelError(f"invalid channel poll close: {exc}") from exc
+    cleaned_unvote: Optional[Dict[str, Any]] = None
+    if poll_unvote is not None:
+        try:
+            cleaned_unvote = clean_group_poll_target(poll_unvote)
+        except ProtocolError as exc:
+            raise ChannelError(f"invalid channel poll unvote: {exc}") from exc
     raw_reply_to = mesg.get("reply_to", "")
     if raw_reply_to in (None, ""):
         reply_to = ""
@@ -684,6 +699,8 @@ def _normalize_message(mesg: Dict[str, Any], *, now: Optional[float] = None) -> 
         message["poll_vote"] = cleaned_vote
     if cleaned_close is not None:
         message["poll_close"] = cleaned_close
+    if cleaned_unvote is not None:
+        message["poll_unvote"] = cleaned_unvote
     if cleaned_location is not None:
         message["location"] = cleaned_location
     if cleaned_contact is not None:
@@ -1450,6 +1467,7 @@ CREATE TABLE IF NOT EXISTS messages (
     poll_options TEXT,
     poll_vote TEXT,
     poll_close TEXT,
+    poll_unvote TEXT,
     reply_to TEXT NOT NULL DEFAULT '',
     location TEXT,
     contact TEXT,
@@ -1925,8 +1943,8 @@ def store_message(
         with conn:
             conn.execute(
                 "INSERT INTO messages(v, hash, channel, author, key, name, text, "
-                "created_at, expires_at, received_at, sig, poll_options, poll_vote, poll_close, reply_to, location, contact, beacon) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at, expires_at, received_at, sig, poll_options, poll_vote, poll_close, poll_unvote, reply_to, location, contact, beacon) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     CHANNEL_VERSION,
                     digest,
@@ -1942,6 +1960,7 @@ def store_message(
                     _dump_poll_field(message.get("poll_options")),
                     _dump_poll_field(message.get("poll_vote")),
                     _dump_poll_field(message.get("poll_close")),
+                    _dump_poll_field(message.get("poll_unvote")),
                     message.get("reply_to", ""),
                     _dump_poll_field(message.get("location")),
                     _dump_poll_field(message.get("contact")),
@@ -2253,6 +2272,7 @@ def create_message(
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     reply_to: Optional[str] = None,
     location: Optional[Dict[str, Any]] = None,
     contact: Optional[Dict[str, Any]] = None,
@@ -2260,9 +2280,10 @@ def create_message(
 ) -> Dict[str, Any]:
     """Create, sign and store a message owned by *identity*.
 
-    At most one of ``poll_options``, ``poll_vote`` and ``poll_close``
-    may be set: a poll (the text is the question), a vote on a poll,
-    or a close of one — each validated like a group poll's.
+    At most one of ``poll_options``, ``poll_vote``, ``poll_close`` and
+    ``poll_unvote`` may be set: a poll (the text is the question), a vote
+    on a poll, a close of one, or a withdrawal of a vote — each validated
+    like a group poll's.
 
     ``reply_to`` is a parent message's hash or unique hex prefix; it
     must already be stored in this channel, and it is covered by the
@@ -2309,6 +2330,8 @@ def create_message(
         body["poll_vote"] = poll_vote
     if poll_close is not None:
         body["poll_close"] = poll_close
+    if poll_unvote is not None:
+        body["poll_unvote"] = poll_unvote
     if reply_to is not None:
         body["reply_to"] = resolve_message_digest(conn, body["channel"], reply_to)
     if location is not None:
@@ -2336,6 +2359,7 @@ def create_message(
             or poll_options is not None
             or poll_vote is not None
             or poll_close is not None
+            or poll_unvote is not None
         ):
             raise ChannelError(
                 "a beacon update must carry a location pin on a "
@@ -2841,11 +2865,15 @@ def search_channel_messages(
         "ORDER BY created_at DESC, hash DESC",
         params,
     ).fetchall()
-    # Poll votes and closes ride as messages so peers can tally them,
+    # Poll votes, unvotes and closes ride as messages so peers can tally them,
     # but they are not chat: drop them before matching, so a run of
     # votes can never use up the requested count and hide the chat
     # message underneath.
-    from .channel_polls import is_channel_poll_close, is_channel_poll_vote
+    from .channel_polls import (
+        is_channel_poll_close,
+        is_channel_poll_unvote,
+        is_channel_poll_vote,
+    )
 
     messages = [
         message
@@ -2853,6 +2881,7 @@ def search_channel_messages(
             conn, [_row_to_message(row) for row in rows]
         )
         if not is_channel_poll_vote(message)
+        and not is_channel_poll_unvote(message)
         and not is_channel_poll_close(message)
     ]
     matches = [
@@ -3121,7 +3150,11 @@ def channel_unread_counts(
         "AND ((c.last_read_at IS NULL AND msg.received_at > m.joined_at) "
         "OR (c.last_read_at IS NOT NULL "
         "AND (msg.created_at > c.last_read_at "
-        "OR (msg.created_at = c.last_read_at AND msg.hash > c.last_read_hash))))"
+        "OR (msg.created_at = c.last_read_at AND msg.hash > c.last_read_hash)))) "
+        # Poll votes, unvotes and closes are not chat; the listing hides
+        # them, so they must not light a badge with no visible post.
+        "AND msg.poll_vote IS NULL AND msg.poll_unvote IS NULL "
+        "AND msg.poll_close IS NULL"
         f"{author_clause} "
         "GROUP BY m.channel",
         params,
@@ -3603,6 +3636,7 @@ class ChannelApp:
         poll_options: Optional[List[str]] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         reply_to: Optional[str] = None,
         location: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
@@ -3616,8 +3650,9 @@ class ChannelApp:
         exactly like a DM or group send — a corrupt defaults file
         fails open with a warning inside ``channel_default_for``,
         so a send never breaks over it.  At most one of
-        ``poll_options``, ``poll_vote`` and ``poll_close`` may be set,
-        making the message a poll, a vote on one, or a close of one.
+        ``poll_options``, ``poll_vote``, ``poll_close`` and
+        ``poll_unvote`` may be set, making the message a poll, a vote
+        on one, a close of one, or a withdrawal of a vote.
         ``reply_to`` is a parent message's hash or unique hex
         prefix in the same channel.  ``location`` pins a place on a
         top-level message; it is refused on a reply or a poll.
@@ -3650,6 +3685,7 @@ class ChannelApp:
                 poll_options=poll_options,
                 poll_vote=poll_vote,
                 poll_close=poll_close,
+                poll_unvote=poll_unvote,
                 reply_to=reply_to,
                 location=location,
                 contact=contact,

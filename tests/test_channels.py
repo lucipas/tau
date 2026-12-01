@@ -2354,6 +2354,29 @@ def test_unread_counts_excludes_muted_channels(identities, tmp_path):
     }
 
 
+def test_unread_counts_ignore_poll_unvotes(identities, tmp_path):
+    _, bob = identities
+    conn = init_db(tmp_path / "channels.sqlite3")
+    source = init_db(tmp_path / "source.sqlite3")
+    _join_at(conn, "general", 1000)
+    # A remote unvote after joining is hidden from listings, so it must not
+    # light the badge on its own.
+    unvote = create_message(
+        source,
+        bob,
+        "general",
+        "withdrew vote",
+        name="bob",
+        now=1001,
+        poll_unvote={"author": "ab" * 16, "sent_at": 1000.0},
+    )
+    store_message(conn, unvote, now=1001)
+    assert channel_unread_counts(conn) == {}
+
+    store_message(conn, _store_from(identities, source, bob, "general", "post", 1002), now=1002)
+    assert channel_unread_counts(conn) == {"general": 1}
+
+
 def test_unread_counts_empty_without_messages(tmp_path):
     conn = init_db(tmp_path / "channels.sqlite3")
     _join_at(conn, "general", 1000)
@@ -2682,13 +2705,32 @@ def test_poll_message_signs_verifies_and_round_trips(identities, tmp_path):
         )
         assert tally["counts"] == [0, 1]
         assert tally["my_vote"] == 1
+        unvote = create_message(
+            conn,
+            bob,
+            "general",
+            "withdrew vote",
+            name="bob",
+            now=1002,
+            poll_unvote={"author": poll["author"], "sent_at": poll["created_at"]},
+        )
+        assert get_message(conn, unvote["hash"])["poll_unvote"] == {
+            "author": poll["author"],
+            "sent_at": poll["created_at"],
+        }
+        tally = channel_poll_tally(
+            channel_history(conn, "general"), poll, own_hash=author_of(bob)
+        )
+        assert tally["counts"] == [0, 0]
+        assert tally["total"] == 0
+        assert tally["my_vote"] is None
         close = create_message(
             conn,
             alice,
             "general",
             "closed the poll",
             name="alice",
-            now=1002,
+            now=1003,
             poll_close={"author": poll["author"], "sent_at": poll["created_at"]},
         )
         assert get_message(conn, close["hash"])["poll_close"] == {
@@ -2718,6 +2760,21 @@ def test_poll_fields_are_covered_by_the_hash(identities, tmp_path):
         stripped = {k: v for k, v in poll.items() if k != "poll_options"}
         with pytest.raises(ChannelError):
             verify_message(stripped)
+        unvote = create_message(
+            conn,
+            alice,
+            "general",
+            "withdrew vote",
+            name="alice",
+            now=1001,
+            poll_unvote={"author": poll["author"], "sent_at": poll["created_at"]},
+        )
+        tampered_unvote = dict(
+            unvote,
+            poll_unvote={"author": "ab" * 16, "sent_at": poll["created_at"]},
+        )
+        with pytest.raises(ChannelError):
+            verify_message(tampered_unvote)
     finally:
         conn.close()
 
@@ -2752,6 +2809,27 @@ def test_poll_rejects_bad_options_and_mixed_fields(identities, tmp_path):
                 now=1000,
                 poll_vote={"target": {"author": "ab" * 16, "sent_at": 1000.0}, "option": -1},
             )
+        with pytest.raises(ChannelError, match="poll unvote"):
+            create_message(
+                conn,
+                alice,
+                "general",
+                "withdrew vote",
+                name="alice",
+                now=1000,
+                poll_unvote={"author": "ab" * 16},
+            )
+        with pytest.raises(ChannelError, match="only one of"):
+            create_message(
+                conn,
+                alice,
+                "general",
+                "voted",
+                name="alice",
+                now=1000,
+                poll_vote={"target": {"author": "ab" * 16, "sent_at": 1000.0}, "option": 0},
+                poll_unvote={"author": "ab" * 16, "sent_at": 1000.0},
+            )
         # A plain message still carries no poll fields at all.
         plain = create_message(
             conn, alice, "general", "hello", name="alice", now=1000
@@ -2759,6 +2837,7 @@ def test_poll_rejects_bad_options_and_mixed_fields(identities, tmp_path):
         assert "poll_options" not in plain
         assert "poll_vote" not in plain
         assert "poll_close" not in plain
+        assert "poll_unvote" not in plain
     finally:
         conn.close()
 
@@ -2792,7 +2871,7 @@ def test_init_db_migrates_a_pre_poll_store(identities, tmp_path):
         columns = {
             row[1] for row in conn.execute("PRAGMA table_info(messages)")
         }
-        assert {"poll_options", "poll_vote", "poll_close"} <= columns
+        assert {"poll_options", "poll_vote", "poll_close", "poll_unvote"} <= columns
         poll = create_message(
             conn,
             alice,

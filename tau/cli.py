@@ -189,6 +189,7 @@ from .channel_polls import (
     channel_poll_tally,
     is_channel_poll,
     is_channel_poll_close,
+    is_channel_poll_unvote,
     is_channel_poll_vote,
     poll_identity as channel_poll_identity,
     resolve_channel_poll,
@@ -5588,6 +5589,33 @@ def build_parser() -> argparse.ArgumentParser:
     channel_close_poll.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS")
     channel_close_poll.set_defaults(func=cmd_channel_close_poll)
 
+    channel_unvote = channel_sub.add_parser(
+        "unvote",
+        parents=[common],
+        help="withdraw your vote on a channel poll",
+    )
+    channel_unvote.add_argument("channel", metavar="NAME", help="channel the poll is in")
+    channel_unvote.add_argument(
+        "poll",
+        metavar="POLL",
+        help="poll message hash or unique prefix (see `tau channel read`)",
+    )
+    channel_unvote.add_argument(
+        "--to",
+        action="append",
+        default=None,
+        metavar="NAME|HASH",
+        help="publish only to these peers (repeatable)",
+    )
+    channel_unvote.add_argument(
+        "--no-publish",
+        action="store_true",
+        help="store locally without contacting peers",
+    )
+    channel_unvote.add_argument("--ttl", type=int, default=MAX_GOSSIP_TTL, metavar="HOPS")
+    channel_unvote.add_argument("--timeout", type=float, default=15.0, metavar="SECONDS")
+    channel_unvote.set_defaults(func=cmd_channel_unvote)
+
     channel_retract = channel_sub.add_parser(
         "retract",
         parents=[common],
@@ -6925,6 +6953,7 @@ def _publish_local_channel_message(
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     location: Optional[Dict[str, Any]] = None,
     contact: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -6947,6 +6976,7 @@ def _publish_local_channel_message(
         poll_options=poll_options,
         poll_vote=poll_vote,
         poll_close=poll_close,
+        poll_unvote=poll_unvote,
         reply_to=reply_to,
         location=location,
         contact=contact,
@@ -7090,6 +7120,7 @@ def _publish_local_post(
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
     topic: Optional[str] = None,
     reaction_target: Optional[str] = None,
     reaction: Optional[str] = None,
@@ -7147,7 +7178,7 @@ def _publish_local_post(
             )
         # A channel send rides the same local publish socket as a Tan
         # post; route it before the Tan-only handling below.  A poll,
-        # vote or close rides it the same way, as poll fields on the
+        # vote, close or unvote rides it the same way, as poll fields on the
         # channel message.  The channel reply target rides along: it is
         # a channel message hash, not a Tan post hash, so it must not
         # reach create_post.
@@ -7163,6 +7194,7 @@ def _publish_local_post(
             poll_options=poll_options,
             poll_vote=poll_vote,
             poll_close=poll_close,
+            poll_unvote=poll_unvote,
             location=location,
             contact=contact,
         )
@@ -10873,9 +10905,13 @@ def _print_channel_messages(
         print(f"No stored messages in #{channel}.")
         return
     for message in messages:
-        # Votes and closes are not chat: they ride as messages so
+        # Votes, unvotes and closes are not chat: they ride as messages so
         # peers can tally them, but they render on the poll itself.
-        if is_channel_poll_vote(message) or is_channel_poll_close(message):
+        if (
+            is_channel_poll_vote(message)
+            or is_channel_poll_unvote(message)
+            or is_channel_poll_close(message)
+        ):
             continue
         name = message.get("name") or "anonymous"
         author = short_hash(str(message.get("author", "")))
@@ -11056,8 +11092,10 @@ def cmd_channel_show(args: argparse.Namespace) -> int:
                 for message in page:
                     if str(message.get("author", "")) in blocked:
                         continue
-                    if is_channel_poll_vote(message) or is_channel_poll_close(
-                        message
+                    if (
+                        is_channel_poll_vote(message)
+                        or is_channel_poll_unvote(message)
+                        or is_channel_poll_close(message)
                     ):
                         continue
                     last = message
@@ -11470,12 +11508,13 @@ def cmd_channel_read(args: argparse.Namespace) -> int:
         reactions = app.reactions(
             name, [str(message.get("hash", "")) for message in messages]
         )
-    # Votes and closes are not chat: hide them from the listing and
+    # Votes, unvotes and closes are not chat: hide them from the listing and
     # render their tally on the poll instead, from the full history.
     messages = [
         message
         for message in messages
         if not is_channel_poll_vote(message)
+        and not is_channel_poll_unvote(message)
         and not is_channel_poll_close(message)
     ]
     _attach_channel_poll_tallies(
@@ -11786,6 +11825,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             message
             for message in channel_hits
             if not is_channel_poll_vote(message)
+            and not is_channel_poll_unvote(message)
             and not is_channel_poll_close(message)
         ]
         if channel_hits:
@@ -12263,8 +12303,9 @@ def _send_channel_poll_message(
     poll_options: Optional[List[str]] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
+    poll_unvote: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Post one channel poll, vote, or close, like ``cmd_channel_send``.
+    """Post one channel poll, vote, close, or unvote, like ``cmd_channel_send``.
 
     The same three routes as a plain channel send (the serving node
     via IPC, else a one-shot local node, else local-only storage)
@@ -12279,6 +12320,7 @@ def _send_channel_poll_message(
             poll_options=poll_options,
             poll_vote=poll_vote,
             poll_close=poll_close,
+            poll_unvote=poll_unvote,
         )
         return {"message": message, "published": None}
     node = TauNode(config, name=config.name)
@@ -12300,6 +12342,8 @@ def _send_channel_poll_message(
             request["poll_vote"] = poll_vote
         if poll_close is not None:
             request["poll_close"] = poll_close
+        if poll_unvote is not None:
+            request["poll_unvote"] = poll_unvote
         return publish_running(config.data_dir, **request)
     try:
         app = ChannelApp(
@@ -12319,6 +12363,7 @@ def _send_channel_poll_message(
             poll_options=poll_options,
             poll_vote=poll_vote,
             poll_close=poll_close,
+            poll_unvote=poll_unvote,
         )
     finally:
         node.stop()
@@ -12673,6 +12718,54 @@ def cmd_channel_close_poll(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     summary = f"closed the poll {poll.get('text')!r} in #{name}"
+    return _report_channel_poll_send(args, result, summary)
+
+
+def cmd_channel_unvote(args: argparse.Namespace) -> int:
+    config = _make_config(args)
+    try:
+        name = clean_channel_name(args.channel)
+    except ChannelError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        poll = _resolve_channel_poll_for_vote(args, config, name)
+    except ChannelError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    app = ChannelApp(config, _tan_identity(config), name=config.name)
+    history = app.all_history(name)
+    own_hash = _own_destination_hash(config)
+    tally = channel_poll_tally(history, poll, own_hash=own_hash)
+    if tally["closed"]:
+        print("error: this poll is closed", file=sys.stderr)
+        return 2
+    if tally["my_vote"] is None:
+        print(
+            "error: you have no vote on this poll to withdraw",
+            file=sys.stderr,
+        )
+        return 2
+    identity = channel_poll_identity(poll)
+    if identity is None:
+        print(
+            "error: this poll has no usable identity;"
+            " it may predate polls or lack an identity",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        result = _send_channel_poll_message(
+            args,
+            config,
+            name,
+            "withdrew vote",
+            poll_unvote={"author": identity[0], "sent_at": identity[1]},
+        )
+    except ChannelError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    summary = f"withdrew your vote on {poll.get('text')!r} in #{name}"
     return _report_channel_poll_send(args, result, summary)
 
 

@@ -7478,6 +7478,36 @@ def test_channel_polls_via_api(tmp_path):
         assert payload["messages"][0]["poll"]["counts"] == [1, 1]
         assert payload["messages"][0]["poll"]["my_vote"] == 0
 
+        # Unvoting through the API clears the tally, and the unvote
+        # record itself never shows in the listing.
+        status, _, payload = _json(
+            bridge,
+            "/api/channels/unvote",
+            method="POST",
+            body={"channel": "general", "poll": poll["hash"][:8]},
+        )
+        assert status == 200
+        assert payload["message"]["poll_unvote"] == {
+            "author": poll["author"],
+            "sent_at": poll["created_at"],
+        }
+        status, _, payload = _json(
+            bridge, "/api/channels/messages?channel=general"
+        )
+        assert [item["text"] for item in payload["messages"]] == ["which day?"]
+        assert payload["messages"][0]["poll"]["counts"] == [0, 1]
+        assert payload["messages"][0]["poll"]["my_vote"] is None
+
+        # Nothing left to withdraw.
+        status, _, payload = _json(
+            bridge,
+            "/api/channels/unvote",
+            method="POST",
+            body={"channel": "general", "poll": poll["hash"][:8]},
+        )
+        assert status == 400
+        assert "no vote" in payload["error"]["message"]
+
         # Only the poll's creator can close it: a poll from alice
         # refuses the close, then the own poll closes.
         conn = init_channel_db(node.config.channels_db_path)
@@ -7520,6 +7550,16 @@ def test_channel_polls_via_api(tmp_path):
             "/api/channels/vote",
             method="POST",
             body={"channel": "general", "poll": poll["hash"], "option": 2},
+        )
+        assert status == 400
+        assert "closed" in payload["error"]["message"]
+
+        # Nor unvotes.
+        status, _, payload = _json(
+            bridge,
+            "/api/channels/unvote",
+            method="POST",
+            body={"channel": "general", "poll": poll["hash"]},
         )
         assert status == 400
         assert "closed" in payload["error"]["message"]
