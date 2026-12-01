@@ -8,6 +8,7 @@ from tau.channel_polls import (
     clean_poll_options,
     is_channel_poll,
     is_channel_poll_close,
+    is_channel_poll_unvote,
     is_channel_poll_vote,
     poll_identity,
     resolve_channel_poll,
@@ -77,6 +78,22 @@ def _close(author, created_at, target_author=ALICE, target_sent_at=1000.0):
     }
 
 
+def _unvote(author, created_at, target_author=ALICE, target_sent_at=1000.0, digest="u"):
+    return {
+        "v": 1,
+        "hash": digest * 64,
+        "channel": "general",
+        "author": author,
+        "key": "k" * 128,
+        "name": "voter",
+        "text": "withdrew vote",
+        "created_at": created_at,
+        "received_at": created_at,
+        "sig": "s" * 128,
+        "poll_unvote": {"author": target_author, "sent_at": target_sent_at},
+    }
+
+
 def test_clean_poll_options_uses_tan_rules():
     assert clean_poll_options(["a", "b"]) == ["a", "b"]
     with pytest.raises(Exception):
@@ -96,10 +113,13 @@ def test_is_channel_poll_vote_close():
     assert is_channel_poll(poll)
     assert not is_channel_poll_vote(poll)
     assert not is_channel_poll_close(poll)
+    assert not is_channel_poll_unvote(poll)
     assert is_channel_poll_vote(_vote(BOB, 1001.0, 0))
     assert is_channel_poll_close(_close(ALICE, 1002.0))
+    assert is_channel_poll_unvote(_unvote(BOB, 1003.0))
     assert not is_channel_poll({"text": "plain"})
     assert not is_channel_poll_vote({"poll_vote": {"target": {}, "option": 0}})
+    assert not is_channel_poll_unvote({"poll_unvote": {"author": ALICE}})
 
 
 def test_tally_counts_one_vote_per_voter():
@@ -129,6 +149,72 @@ def test_tally_revote_moves_vote_and_my_vote():
     assert tally["counts"] == [0, 1]
     assert tally["total"] == 1
     assert tally["my_vote"] == 1
+
+
+def test_tally_unvote_clears_standing_vote_and_my_vote():
+    poll = _poll()
+    messages = [
+        poll,
+        _vote(BOB, 1001.0, 0, digest="1"),
+        _vote(CAROL, 1002.0, 1, digest="2"),
+        _unvote(BOB, 1003.0, digest="3"),
+    ]
+    tally = channel_poll_tally(messages, poll, own_hash=BOB)
+    assert tally["counts"] == [0, 1]
+    assert tally["total"] == 1
+    assert tally["my_vote"] is None
+    assert [voter["author"] for voter in tally["voters"]] == [CAROL]
+
+
+def test_tally_unvote_without_a_vote_is_a_noop():
+    poll = _poll()
+    messages = [poll, _vote(BOB, 1001.0, 0, digest="1"), _unvote(CAROL, 1002.0, digest="2")]
+    tally = channel_poll_tally(messages, poll)
+    assert tally["counts"] == [1, 0]
+    assert tally["total"] == 1
+
+
+def test_tally_vote_after_unvote_restores_it():
+    poll = _poll()
+    messages = [
+        poll,
+        _vote(BOB, 1001.0, 0, digest="1"),
+        _unvote(BOB, 1003.0, digest="3"),
+        _vote(BOB, 1005.0, 1, digest="4"),
+    ]
+    tally = channel_poll_tally(messages, poll, own_hash=BOB)
+    assert tally["counts"] == [0, 1]
+    assert tally["total"] == 1
+    assert tally["my_vote"] == 1
+
+
+def test_tally_older_vote_cannot_resurrect_under_unvote():
+    poll = _poll()
+    messages = [
+        poll,
+        _vote(BOB, 1001.0, 0, digest="1"),
+        _unvote(BOB, 1003.0, digest="3"),
+        # A vote stamped before the unvote, arriving late.
+        _vote(BOB, 1002.0, 1, digest="2"),
+    ]
+    tally = channel_poll_tally(messages, poll, own_hash=BOB)
+    assert tally["counts"] == [0, 0]
+    assert tally["total"] == 0
+    assert tally["my_vote"] is None
+
+
+def test_tally_unvote_after_close_is_ignored():
+    poll = _poll()
+    messages = [
+        poll,
+        _vote(BOB, 1001.0, 0, digest="1"),
+        _close(ALICE, 1002.0),
+        _unvote(BOB, 1003.0, digest="3"),
+    ]
+    tally = channel_poll_tally(messages, poll)
+    assert tally["closed"] is True
+    assert tally["counts"] == [1, 0]
+    assert tally["total"] == 1
 
 
 def test_tally_own_when_author_is_this_node():
@@ -187,7 +273,7 @@ def test_resolve_channel_poll_by_prefix():
     poll = _poll()
     other = _poll(created_at=2000.0)
     other["hash"] = "q" * 64
-    messages = [poll, other, _vote(BOB, 1001.0, 0, digest="1")]
+    messages = [poll, other, _vote(BOB, 1001.0, 0, digest="1"), _unvote(BOB, 1003.0, digest="u")]
     assert resolve_channel_poll(messages, "p" * 8) is poll
     assert resolve_channel_poll(messages, "p" * 64) is poll
     with pytest.raises(ValueError, match="no poll"):
@@ -195,6 +281,9 @@ def test_resolve_channel_poll_by_prefix():
     # A vote record never resolves as the poll itself.
     with pytest.raises(ValueError, match="no poll"):
         resolve_channel_poll(messages, "1" * 8)
+    # Neither does an unvote record.
+    with pytest.raises(ValueError, match="no poll"):
+        resolve_channel_poll(messages, "u" * 8)
     # Ambiguous prefix: two polls sharing a prefix.
     twin = _poll(created_at=3000.0)
     twin["hash"] = "p" * 8 + "f" * 56

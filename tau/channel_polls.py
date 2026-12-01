@@ -6,21 +6,22 @@ normalised options a Tan poll enforces (see
 :func:`tau.tangents.tan._clean_poll_options`).  A vote is a channel
 message carrying ``poll_vote``: the poll's logical identity plus the
 chosen option's index.  A close carries ``poll_close`` with the same
-identity.  The identity is the one group polls already use — the
-poll author's destination hash and the poll's ``created_at`` — so a
-vote or close resolves against every peer's copy of the poll,
-whatever each node stored.
+identity, and an unvote carries ``poll_unvote`` with it.  The identity
+is the one group polls already use — the poll author's destination hash
+and the poll's ``created_at`` — so a vote, close or unvote resolves
+against every peer's copy of the poll, whatever each node stored.
 
 The tally is derived from stored messages, never stored: one
 standing vote per voter (the latest by send time, then hash), votes
 past the close are excluded, and only a close from the poll's own
-author closes it.  Vote and close records are not chat — callers
-hide them from listings and render the tally on the poll itself
-instead.
+author closes it.  An unvote is the voter's latest word too: it
+clears their standing vote, and voting again after unvoting restores
+it.  Vote, close and unvote records are not chat — callers hide them
+from listings and render the tally on the poll itself instead.
 
 Poll fields ride on the ordinary signed channel message (see
-:mod:`tau.channels`): ``poll_options``, ``poll_vote`` and
-``poll_close`` are covered by the message hash when present, so a
+:mod:`tau.channels`): ``poll_options``, ``poll_vote``, ``poll_close``
+and ``poll_unvote`` are covered by the message hash when present, so a
 relay cannot strip or swap them without breaking the signature.
 """
 
@@ -78,6 +79,17 @@ def is_channel_poll_close(record: Dict[str, Any]) -> bool:
         return False
     try:
         clean_poll_target(record.get("poll_close"))
+    except ProtocolError:
+        return False
+    return True
+
+
+def is_channel_poll_unvote(record: Dict[str, Any]) -> bool:
+    """True when *record* withdraws a vote on a channel poll."""
+    if not isinstance(record, dict) or record.get("poll_unvote") is None:
+        return False
+    try:
+        clean_poll_target(record.get("poll_unvote"))
     except ProtocolError:
         return False
     return True
@@ -162,18 +174,27 @@ def channel_poll_tally(
         close_at = float(close_at)
         if cutoff is None or close_at < cutoff:
             cutoff = close_at
-    # One standing vote per voter: the latest by send time, then by
-    # hash, wins — voting again changes your vote.
+    # One standing vote per voter: the latest word wins, whether it
+    # is a vote or an unvote — voting again changes your vote, and
+    # unvoting withdraws it, leaving no standing vote behind.  An
+    # unvote stamped after the close cutoff is ignored like a late
+    # vote: the tally froze at the close.
     standing: Dict[str, Dict[str, Any]] = {}
     for record in messages:
-        if record.get("channel") != channel or not is_channel_poll_vote(record):
+        if record.get("channel") != channel:
             continue
-        vote = record["poll_vote"]
-        target = vote["target"]
+        vote = None
+        unvote = None
+        if is_channel_poll_vote(record):
+            vote = record["poll_vote"]
+        elif is_channel_poll_unvote(record):
+            unvote = record["poll_unvote"]
+        else:
+            continue
+        # A vote wraps its target with the option; an unvote (like a
+        # close) is the target itself.
+        target = vote["target"] if vote is not None else unvote
         if (target["author"], target["sent_at"]) != identity:
-            continue
-        option = vote["option"]
-        if not 0 <= option < len(options):
             continue
         sent_at = record.get("created_at")
         if isinstance(sent_at, bool) or not isinstance(sent_at, (int, float)):
@@ -187,13 +208,22 @@ def channel_poll_tally(
         key = (sent_at, str(record.get("hash") or ""))
         previous = standing.get(voter)
         if previous is None or key > previous["_key"]:
-            standing[voter] = {
-                "_key": key,
-                "author": voter,
-                "name": str(record.get("name") or ""),
-                "option": option,
-                "voted_at": sent_at,
-            }
+            if vote is not None:
+                option = vote["option"]
+                if not 0 <= option < len(options):
+                    continue
+                standing[voter] = {
+                    "_key": key,
+                    "author": voter,
+                    "name": str(record.get("name") or ""),
+                    "option": option,
+                    "voted_at": sent_at,
+                }
+            else:
+                # The voter's latest word is an unvote: no standing vote
+                # — but the key stays, so an older vote cannot resurrect
+                # under it, and a later vote can still replace it.
+                standing[voter] = {"_key": key, "option": None}
     voters = [
         {
             "author": vote["author"],
@@ -202,7 +232,11 @@ def channel_poll_tally(
             "voted_at": vote["voted_at"],
         }
         for vote in sorted(
-            standing.values(),
+            (
+                vote
+                for vote in standing.values()
+                if vote.get("option") is not None
+            ),
             key=lambda vote: (
                 -vote["voted_at"],
                 vote["name"].lower(),
@@ -236,7 +270,7 @@ def attach_channel_poll_tallies(
 ) -> None:
     """Attach a ``poll`` tally to each channel-poll record, in place.
 
-    Vote and close records are left untouched — callers hide them
+    Vote, unvote and close records are left untouched — callers hide them
     from listings and render the tally on the poll instead.
     """
     for record in messages:
@@ -251,7 +285,7 @@ def resolve_channel_poll(
 ) -> Dict[str, Any]:
     """Resolve a poll hash or unique hex prefix to one stored poll.
 
-    Only the poll itself resolves — a vote or close record never
+    Only the poll itself resolves — a vote, unvote or close record never
     does.  Raises :class:`ValueError` when the reference is empty,
     matches nothing, or matches more than one poll.
     """

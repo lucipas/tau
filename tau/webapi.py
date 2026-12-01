@@ -271,6 +271,7 @@ script) can read what arrives from the mesh and send messages back:
     POST /api/channels/edit-scheduled  edit a queued channel message's text/time
     POST /api/channels/poll  post a poll (``{"channel", "question", "options": [...]}``)
     POST /api/channels/vote  vote on a poll (``{"channel", "poll", "option"}``)
+    POST /api/channels/unvote  withdraw your vote on a poll (``{"channel", "poll"}``)
     POST /api/channels/close-poll  close a poll you created (``{"channel", "poll"}``)
     POST /api/channels/topic  set a channel topic (``{"channel": "<name>", "topic": "<text>"}``; empty clears)
     POST /api/channels/pin  pin a stored message (``{"channel": "<name>", "hash": "<64 hex>"}``)
@@ -436,6 +437,7 @@ from .channel_polls import (
     clean_poll_options as clean_channel_poll_options,
     is_channel_poll,
     is_channel_poll_close,
+    is_channel_poll_unvote,
     is_channel_poll_vote,
     poll_identity as channel_poll_identity,
     resolve_channel_poll,
@@ -5103,7 +5105,7 @@ class WebBridge:
     ) -> List[Dict[str, Any]]:
         """Stored messages for *channel*, newest first, minus blocked authors.
 
-        Vote and close records are hidden — they render on the poll
+        Vote, unvote and close records are hidden — they render on the poll
         itself — and each poll carries its derived ``poll`` tally,
         counted from the channel's full history so votes a page left
         out still count.
@@ -5154,7 +5156,11 @@ class WebBridge:
         for message in messages:
             if str(message.get("author", "")) in blocked:
                 continue
-            if is_channel_poll_vote(message) or is_channel_poll_close(message):
+            if (
+                is_channel_poll_vote(message)
+                or is_channel_poll_unvote(message)
+                or is_channel_poll_close(message)
+            ):
                 continue
             match = by_hash.get(str(message.get("hash")))
             if match is not None and "poll" in match:
@@ -5418,6 +5424,36 @@ class WebBridge:
                 "target": {"author": identity[0], "sent_at": identity[1]},
                 "option": index,
             },
+        )
+
+    def channel_unvote(self, channel: str, poll: str) -> Dict[str, Any]:
+        """Withdraw this node's vote on a channel poll."""
+        from .channels import clean_channel_name
+
+        app = self._channel_app()
+        if app is None:
+            raise WebBridgeError(
+                "public channels are not enabled; run serve --channels"
+            )
+        name = clean_channel_name(channel)
+        if not isinstance(poll, str) or not poll.strip():
+            raise ValueError("field 'poll' is required")
+        history = app.all_history(name)
+        record = resolve_channel_poll(history, poll)
+        own_hash = getattr(self.node, "destination_hexhash", None)
+        tally = channel_poll_tally(history, record, own_hash=own_hash)
+        if tally["closed"]:
+            raise ValueError("this poll is closed")
+        if tally["my_vote"] is None:
+            raise ValueError("you have no vote on this poll to withdraw")
+        identity = channel_poll_identity(record)
+        if identity is None:
+            raise ValueError("this poll has no usable identity")
+        return app.send(
+            name,
+            "withdrew vote",
+            publish=True,
+            poll_unvote={"author": identity[0], "sent_at": identity[1]},
         )
 
     def channel_close_poll(self, channel: str, poll: str) -> Dict[str, Any]:
@@ -18722,6 +18758,33 @@ class _WebHandler(BaseHTTPRequestHandler):
                     return
                 try:
                     message = self.bridge.channel_vote(channel, poll, option)
+                except (ValueError, ProtocolError) as exc:
+                    self._send_json({"error": {"message": str(exc)}}, head_only, 400)
+                    return
+                except WebBridgeError as exc:
+                    self._send_json({"error": {"message": str(exc)}}, head_only, 503)
+                    return
+                self._send_json({"ok": True, "message": message}, head_only)
+                return
+            if path == "/api/channels/unvote":
+                channel = body.get("channel")
+                poll = body.get("poll")
+                if not isinstance(channel, str) or not channel.strip():
+                    self._send_json(
+                        {"error": {"message": "field 'channel' is required"}},
+                        head_only,
+                        400,
+                    )
+                    return
+                if not isinstance(poll, str) or not poll.strip():
+                    self._send_json(
+                        {"error": {"message": "field 'poll' is required"}},
+                        head_only,
+                        400,
+                    )
+                    return
+                try:
+                    message = self.bridge.channel_unvote(channel, poll)
                 except (ValueError, ProtocolError) as exc:
                     self._send_json({"error": {"message": str(exc)}}, head_only, 400)
                     return

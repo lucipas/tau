@@ -11735,6 +11735,9 @@ def test_parser_channel_poll_vote_close_poll():
     assert args.option == "2"
     args = parser.parse_args(["channel", "close-poll", "general", "pppp"])
     assert args.func is cli.cmd_channel_close_poll
+    args = parser.parse_args(["channel", "unvote", "general", "pppp"])
+    assert args.func is cli.cmd_channel_unvote
+    assert args.poll == "pppp"
 
 
 def test_parser_channel_show_arguments():
@@ -11941,6 +11944,62 @@ def test_channel_poll_vote_close_round_trip(tmp_path, capsys):
     code = cli.main(
         [
             "channel",
+            "unvote",
+            "--data-dir",
+            str(data_dir),
+            "--no-publish",
+            "general",
+            prefix,
+        ]
+    )
+    assert code == 0
+    assert "withdrew your vote" in capsys.readouterr().out
+
+    code = cli.main(["channel", "read", "--data-dir", str(data_dir), "general"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "1. Saturday — 0 votes" in out
+    assert "2. Sunday — 0 votes" in out
+    assert "your vote" not in out
+    # The unvote itself is not a chat message either.
+    assert "withdrew vote" not in out
+
+    # Nothing left to withdraw.
+    code = cli.main(
+        [
+            "channel",
+            "unvote",
+            "--data-dir",
+            str(data_dir),
+            "--no-publish",
+            "general",
+            prefix,
+        ]
+    )
+    assert code == 2
+    assert "you have no vote on this poll to withdraw" in capsys.readouterr().err
+
+    # Voting again after unvoting restores the vote.
+    code = cli.main(
+        [
+            "channel",
+            "vote",
+            "--data-dir",
+            str(data_dir),
+            "--no-publish",
+            "general",
+            prefix,
+            "1",
+        ]
+    )
+    assert code == 0
+    code = cli.main(["channel", "read", "--data-dir", str(data_dir), "general"])
+    assert code == 0
+    assert "1. Saturday — 1 vote" in capsys.readouterr().out
+
+    code = cli.main(
+        [
+            "channel",
             "close-poll",
             "--data-dir",
             str(data_dir),
@@ -11966,6 +12025,20 @@ def test_channel_poll_vote_close_round_trip(tmp_path, capsys):
             "general",
             prefix,
             "1",
+        ]
+    )
+    assert code == 2
+    assert "this poll is closed" in capsys.readouterr().err
+
+    code = cli.main(
+        [
+            "channel",
+            "unvote",
+            "--data-dir",
+            str(data_dir),
+            "--no-publish",
+            "general",
+            prefix,
         ]
     )
     assert code == 2
