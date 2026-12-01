@@ -743,7 +743,10 @@ def _normalize_post(mesg: Dict[str, Any], *, now: Optional[float] = None) -> Dic
     if not isinstance(mesg, dict):
         raise PostError("post must be a JSON object")
 
-    version = mesg.get("v", TAN_VERSION)
+    # A post with no version field predates versioning, so it is a v1
+    # post: defaulting to this build's version would make its signed
+    # hash unverifiable.
+    version = mesg.get("v", 1)
     if isinstance(version, bool) or not isinstance(version, int):
         raise PostError(f"unsupported post version: {version!r}")
     if version > TAN_VERSION:

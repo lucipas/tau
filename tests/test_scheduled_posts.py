@@ -1010,7 +1010,10 @@ class _FakeTanApp:
     """TanApp stand-in: records creates and publishes, delivers to nobody."""
 
     def __init__(
-        self, fail_publish: bool = False, fail_repost: bool = False
+        self,
+        fail_publish: bool = False,
+        fail_repost: bool = False,
+        refuse_version: bool = False,
     ):
         self.created = []
         self.reposted = []
@@ -1020,6 +1023,7 @@ class _FakeTanApp:
         self.closed = []
         self.fail_publish = fail_publish
         self.fail_repost = fail_repost
+        self.refuse_version = refuse_version
 
     def close_poll(self, target, *, publish=False):
         record = {"hash": "e" * 64, "kind": "close", "target": target}
@@ -1080,6 +1084,20 @@ class _FakeTanApp:
         if self.fail_publish:
             raise RuntimeError("no route to peers")
         self.published.append((post, targets, ttl))
+        if self.refuse_version:
+            # Every peer refuses the post as too new: not a delivery
+            # failure, so the entry must not burn publish attempts.
+            return {
+                "delivered": 0,
+                "peers": 1,
+                "errors": [
+                    {
+                        "peer": "alice-hash",
+                        "error": "peer rejected the request: post too new",
+                        "code": "post_too_new",
+                    }
+                ],
+            }
         return {"delivered": 0, "peers": 0, "errors": []}
 
 
@@ -1195,6 +1213,23 @@ def test_publish_due_keeps_failed_poll_queued(tmp_path):
     assert result == {"published": 0, "kept": 1}
     assert len(app.polled) == 1
     assert len(load_scheduled_posts(path)) == 1
+
+
+def test_publish_due_treats_version_refusal_as_published(tmp_path):
+    # A peer that refuses the post as too new is not a delivery
+    # failure: the entry publishes instead of burning its attempts
+    # retrying a peer that will never accept this version.
+    path = tmp_path / "scheduled-posts.json"
+    due = schedule_post(path, text="now", publish_at=1000.0, to=["alice"], now=900.0)
+    app = _FakeTanApp(refuse_version=True)
+    resolved = [SimpleNamespace(hexhash="alice-hash")]
+
+    result = publish_due_scheduled_posts(
+        path, app, resolve_peer=lambda target: resolved[0], now=2000.0
+    )
+    assert result == {"published": 1, "kept": 0}
+    queue = load_scheduled_posts(path)
+    assert all(post.id != due.id for post in queue.posts)
 
 
 def test_publish_due_keeps_failed_repost_queued(tmp_path):
