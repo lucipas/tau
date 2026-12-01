@@ -132,7 +132,18 @@ from .rules import RulesError, Ruleset, load_ruleset
 
 log = logging.getLogger(__name__)
 
-TAN_VERSION = 1
+TAN_VERSION = 2
+# Tan post format version.  A peer accepts any version up to its own —
+# history written by older builds keeps verifying — and skips a newer
+# version cleanly instead of treating it as a corrupt post (see
+# PostTooNewError): the peer cannot verify what it does not understand,
+# but the post is not tampered with, and the author's later posts are
+# skipped the same way, so no chain stalls waiting for a parent that
+# can never arrive.  A new signed field ships with a version bump, so
+# an older peer refuses the post as "too new" instead of rebuilding
+# its hash without the field and failing verification (#891: alt text
+# shipped at v1, so pre-alt peers reject alt-bearing posts with a hash
+# mismatch; from v2 on, a new signed field is identifiable as newer).
 TAN_FEED_PATH = "/tan/feed"
 TAN_POST_PATH = "/tan/post"
 
@@ -300,6 +311,16 @@ class TanError(ValueError):
 
 class PostError(TanError):
     """Raised when a post is malformed, unsigned or has a broken chain."""
+
+
+class PostTooNewError(PostError):
+    """Raised when a post carries a Tan version newer than this build.
+
+    A newer post is not corrupt — this peer simply cannot verify it
+    yet.  Callers treat it as a clean skip (count it, do not log it
+    as a verification failure), so a mixed-version mesh degrades
+    gracefully instead of failing the sync.
+    """
 
 
 # -- small validation helpers ---------------------------------------------
@@ -723,7 +744,17 @@ def _normalize_post(mesg: Dict[str, Any], *, now: Optional[float] = None) -> Dic
         raise PostError("post must be a JSON object")
 
     version = mesg.get("v", TAN_VERSION)
-    if isinstance(version, bool) or version != TAN_VERSION:
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise PostError(f"unsupported post version: {version!r}")
+    if version > TAN_VERSION:
+        # Newer than this build: the peer cannot verify it, but the
+        # post is not corrupt — the caller skips it cleanly instead of
+        # treating it as a verification failure (see PostTooNewError).
+        raise PostTooNewError(
+            f"post version {version} is newer than supported version "
+            f"{TAN_VERSION}; upgrade to read it"
+        )
+    if version < 1:
         raise PostError(f"unsupported post version: {version!r}")
 
     author = _require_hex(mesg.get("author"), AUTHOR_HEX_LENGTH, "author")
@@ -856,7 +887,7 @@ def _normalize_post(mesg: Dict[str, Any], *, now: Optional[float] = None) -> Dic
         contact = None
 
     post = {
-        "v": TAN_VERSION,
+        "v": version,
         "author": author,
         "key": key,
         "name": name,
@@ -2103,7 +2134,11 @@ def store_post(
                 "received_at, expires_at, sig, seq, linked, kind, target, options, image, location, contact) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    TAN_VERSION,
+                    # The entry's own version, not this build's: a v1
+                    # post stored by a v2 peer must re-verify as v1,
+                    # or the stored row's hash would no longer match
+                    # what its author signed.
+                    post["v"],
                     digest,
                     author,
                     prev,
@@ -9954,6 +9989,13 @@ class TanApp:
                                 continue
                             try:
                                 _, is_new = store_post(conn, raw)
+                            except PostTooNewError:
+                                # Newer than this build: a clean skip,
+                                # not a verification failure — the post
+                                # is not corrupt, this peer just cannot
+                                # read it yet.
+                                skipped += 1
+                                continue
                             except PostError as exc:
                                 errors.append(
                                     {
@@ -10030,6 +10072,11 @@ class TanApp:
                             continue
                         try:
                             _, is_new = store_post(conn, raw)
+                        except PostTooNewError:
+                            # Newer than this build: a clean skip, not
+                            # a verification failure (see above).
+                            skipped += 1
+                            continue
                         except PostError as exc:
                             errors.append(
                                 {
@@ -10271,6 +10318,10 @@ class TanApp:
                 server=self.name,
                 node=getattr(self.node, "destination_hexhash", None),
             )
+        except PostTooNewError as exc:
+            # Newer than this build: the sender learns the peer is
+            # behind, not that the post was corrupt.
+            return response_error("post_too_new", str(exc))
         except (ProtocolError, TanError) as exc:
             return response_error("invalid_post", str(exc))
 
