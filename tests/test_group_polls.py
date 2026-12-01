@@ -61,16 +61,19 @@ def _poll(**kwargs):
     return _record(**kwargs)
 
 
-def _vote(poll, voter, option, sent_at, seq):
+def _vote(poll, voter, option, sent_at, seq, options=None):
     identity = poll_identity(poll, OWN)
     assert identity is not None
+    vote = {"target": {"author": identity[0], "sent_at": identity[1]}, "option": option}
+    if options is not None:
+        vote["options"] = options
     return _record(
         text=f"voted: {identity}",
         sender=voter,
         direction="in" if voter != OWN else "out",
         sent_at=sent_at,
         seq=seq,
-        poll_vote={"target": {"author": identity[0], "sent_at": identity[1]}, "option": option},
+        poll_vote=vote,
     )
 
 
@@ -190,6 +193,74 @@ def test_tally_tracks_own_vote():
     tally = group_poll_tally(messages, poll, own_hash=OWN)
     assert tally["my_vote"] == 1
     assert tally["counts"] == [0, 1]
+
+
+def test_tally_multiple_poll_counts_every_selected_option():
+    poll = _poll(poll_multiple=True)
+    messages = [
+        poll,
+        _vote(poll, BOB, 0, 1001.0, 2, options=[0, 1]),
+        _vote(poll, CAROL, 1, 1002.0, 3, options=[1]),
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["multiple"] is True
+    assert tally["counts"] == [1, 2]
+    assert tally["total"] == 2
+    assert tally["my_vote"] is None
+    # Newest vote first; each voter stands for their full set.
+    assert [v["options"] for v in tally["voters"]] == [[1], [0, 1]]
+
+
+def test_tally_multiple_poll_tracks_own_vote_as_list():
+    poll = _poll(sender=BOB, poll_multiple=True)
+    messages = [poll, _vote(poll, OWN, 0, 1001.0, 2, options=[0, 1])]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["my_vote"] == [0, 1]
+    assert tally["counts"] == [1, 1]
+    assert tally["total"] == 1
+
+
+def test_tally_multiple_poll_falls_back_to_single_option():
+    # A vote from a peer that predates multiple polls carries no
+    # options set; it still counts its one choice.
+    poll = _poll(poll_multiple=True)
+    messages = [poll, _vote(poll, BOB, 1, 1001.0, 2)]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [0, 1]
+    assert tally["voters"][0]["options"] == [1]
+
+
+def test_tally_single_poll_ignores_options_set():
+    poll = _poll()
+    messages = [poll, _vote(poll, BOB, 0, 1001.0, 2, options=[0, 1])]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["multiple"] is False
+    assert tally["counts"] == [1, 0]
+    assert tally["voters"][0]["options"] == [0]
+
+
+def test_tally_multiple_poll_revote_replaces_set():
+    poll = _poll(poll_multiple=True)
+    messages = [
+        poll,
+        _vote(poll, BOB, 0, 1001.0, 2, options=[0]),
+        _vote(poll, BOB, 1, 1002.0, 3, options=[1]),
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [0, 1]
+    assert tally["total"] == 1
+
+
+def test_tally_multiple_poll_unvote_withdraws_all():
+    poll = _poll(poll_multiple=True)
+    messages = [
+        poll,
+        _vote(poll, BOB, 0, 1001.0, 2, options=[0, 1]),
+        _unvote(poll, BOB, 1002.0, 3),
+    ]
+    tally = group_poll_tally(messages, poll, own_hash=OWN)
+    assert tally["counts"] == [0, 0]
+    assert tally["total"] == 0
 
 
 def test_attach_tallies_leaves_votes_untouched():

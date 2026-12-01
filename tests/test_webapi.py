@@ -393,7 +393,8 @@ class FakeNode:
         self, group, text, *, timeout=20.0, discover_timeout=None, queue=True,
         expires_at=None, send_after=None, in_reply_to=None,
         kind=None, location=None, contact=None, beacon=None,
-        poll_options=None, poll_vote=None, poll_close=None,
+        poll_options=None, poll_multiple=None, poll_vote=None,
+        poll_unvote=None, poll_close=None,
     ):
         self.group_sent.append((group["name"], text))
         self.last_group_expires_at = expires_at
@@ -404,7 +405,9 @@ class FakeNode:
         self.last_group_contact = contact
         self.last_group_beacon = beacon
         self.last_group_poll_options = poll_options
+        self.last_group_poll_multiple = poll_multiple
         self.last_group_poll_vote = poll_vote
+        self.last_group_poll_unvote = poll_unvote
         self.last_group_poll_close = poll_close
         names = {PEER_HASH: "alice", BOB_HASH: "bob"}
         results = []
@@ -2848,6 +2851,74 @@ def test_api_messages_group_unvote_keeps_its_marker(bridge, node):
     assert by_wire["p" * 32]["poll_options"] == ["Saturday", "Sunday"]
     assert by_wire["u" * 32]["poll_unvote"] == {
         "author": "ef" * 16,
+        "sent_at": 100.0,
+    }
+
+
+def test_send_group_poll_vote_accepts_several_options(bridge, node, tmp_path):
+    from tau.groups import GroupStore
+
+    node.groups = GroupStore(tmp_path / "groups.json")
+    group = node.groups.create(
+        "weekend",
+        [PEER_HASH, node.destination_hexhash],
+        created_by=node.destination_hexhash,
+    )
+    group_id = group["id"]
+    poll = {
+        "from": "alice",
+        "destination": PEER_HASH,
+        "text": "which days?",
+        "sent_at": 100.0,
+        "received_at": 100.0,
+        "id": "p" * 32,
+        "kind": "group",
+        "group": group_id,
+        "group_name": "weekend",
+        "direction": "in",
+        "poll_options": ["Saturday", "Sunday"],
+        "poll_multiple": True,
+    }
+    node.inbox.append(poll)
+    bridge.send_group_poll_vote("weekend", "p" * 32, ["Saturday", "Sunday"])
+    assert node.last_group_poll_vote == {
+        "target": {"author": PEER_HASH, "sent_at": 100.0},
+        "option": 0,
+        "options": [0, 1],
+    }
+    # A single-choice poll refuses several options.
+    single = dict(poll)
+    single["id"] = "q" * 32
+    single.pop("poll_multiple")
+    node.inbox.append(single)
+    with pytest.raises(ValueError, match="one option"):
+        bridge.send_group_poll_vote(
+            "weekend", "q" * 32, ["Saturday", "Sunday"]
+        )
+    # An empty set withdraws the standing vote.
+    node.inbox.append(
+        {
+            "from": "tester",
+            "destination": "",
+            "text": "voted: Saturday, Sunday",
+            "sent_at": 101.0,
+            "received_at": 101.0,
+            "id": "v" * 32,
+            "kind": "group",
+            "group": group_id,
+            "group_name": "weekend",
+            "direction": "out",
+            "leg_sent_at": 101.0,
+            "poll_vote": {
+                "target": {"author": PEER_HASH, "sent_at": 100.0},
+                "option": 0,
+                "options": [0, 1],
+            },
+        }
+    )
+    bridge.send_group_poll_vote("weekend", "p" * 32, [])
+    assert node.last_group_poll_unvote == {
+        "author": PEER_HASH,
         "sent_at": 100.0,
     }
 
@@ -19953,11 +20024,13 @@ def test_messages_overlays_group_poll_tally(bridge, node):
         "counts": [0, 1],
         "total": 1,
         "closed": False,
+        "multiple": False,
         "voters": [
             {
                 "author": CAROL_HASH,
                 "name": "carol",
                 "option": 1,
+                "options": [1],
                 "voted_at": 110.0,
             }
         ],
@@ -20267,11 +20340,13 @@ def test_messages_overlays_dm_poll_tally(bridge, node):
         "counts": [0, 1],
         "total": 1,
         "closed": False,
+        "multiple": False,
         "voters": [
             {
                 "author": PEER_HASH,
                 "name": "alice",
                 "option": 1,
+                "options": [1],
                 "voted_at": 110.0,
             }
         ],

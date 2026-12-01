@@ -708,6 +708,7 @@ export default function ChatSection() {
         expiresIn: opts.expiresIn,
         sendIn: opts.sendIn,
         pollOptions: opts.pollOptions,
+        pollMultiple: opts.pollMultiple,
         location: opts.location,
         contact: opts.contact,
       };
@@ -808,14 +809,24 @@ export default function ChatSection() {
   }, []);
 
   const handleVotePoll = useCallback(
-    (message: ChatMessage, option: number) => {
+    (message: ChatMessage, option: number | number[]) => {
       if (!selected) return;
       const pollId = message.wire_id ?? String(message.id);
-      void run("Vote failed", () =>
-        selected.kind === "group"
-          ? voteGroupPoll(selected.key, pollId, option)
-          : voteDmPoll(selected.key, pollId, option),
-      );
+      // The bubble sends 0-based indices; the vote API takes
+      // 1-based option numbers, like the CLI — convert here so a
+      // click on the first option votes for it instead of failing.
+      const apiOption = Array.isArray(option)
+        ? option.map((i) => i + 1)
+        : option + 1;
+      if (selected.kind === "group") {
+        void run("Vote failed", () => voteGroupPoll(selected.key, pollId, apiOption));
+        return;
+      }
+      // A DM poll is single-choice, so the bubble only ever sends one
+      // option here; an array would mean a multiple DM poll, which
+      // does not exist.
+      if (Array.isArray(option)) return;
+      void run("Vote failed", () => voteDmPoll(selected.key, pollId, option + 1));
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [selected],

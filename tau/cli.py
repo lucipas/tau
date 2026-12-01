@@ -3395,6 +3395,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="2-8 distinct options",
     )
     group_poll.add_argument(
+        "--multiple",
+        action="store_true",
+        help="let each voter pick several options instead of one",
+    )
+    group_poll.add_argument(
         "--timeout", type=float, default=20.0, metavar="SECONDS"
     )
     group_poll.add_argument(
@@ -3434,7 +3439,9 @@ def build_parser() -> argparse.ArgumentParser:
     group_vote.add_argument(
         "option",
         metavar="OPTION",
-        help="option number (1-based) or the exact option text",
+        nargs="+",
+        help="option number (1-based) or the exact option text; "
+        "several on a multiple-choice poll",
     )
     group_vote.add_argument(
         "--timeout", type=float, default=20.0, metavar="SECONDS"
@@ -16135,6 +16142,7 @@ def _send_group_local_message(
     wait: float = 0.0,
     send_after: Optional[float] = None,
     poll_options: Optional[List[str]] = None,
+    poll_multiple: Optional[bool] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
@@ -16169,6 +16177,7 @@ def _send_group_local_message(
         location=location,
         contact=contact,
         poll_options=poll_options,
+        poll_multiple=poll_multiple,
         poll_vote=poll_vote,
         poll_unvote=poll_unvote,
         poll_close=poll_close,
@@ -19149,9 +19158,15 @@ def _print_message_entry(
         # never printed as messages (see cmd_messages).
         options = poll["options"]
         counts = poll.get("counts") or [0] * len(options)
+        my_vote = poll.get("my_vote")
         for position, option in enumerate(options):
             count = counts[position] if position < len(counts) else 0
-            mine = " ← your vote" if poll.get("my_vote") == position else ""
+            mine = (
+                " ← your vote"
+                if my_vote == position
+                or (isinstance(my_vote, list) and position in my_vote)
+                else ""
+            )
             print(f"  🗳️ {position + 1}. {option} — {count} vote(s){mine}")
         total = poll.get("total", 0)
         closed = " (closed)" if poll.get("closed") else ""
@@ -23407,6 +23422,7 @@ def _send_group_via_running_node(
     location: Optional[Dict[str, Any]] = None,
     contact: Optional[Dict[str, Any]] = None,
     poll_options: Optional[List[str]] = None,
+    poll_multiple: Optional[bool] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
@@ -23433,6 +23449,7 @@ def _send_group_via_running_node(
             wait=wait,
             send_after=send_after,
             poll_options=poll_options,
+            poll_multiple=poll_multiple,
             poll_vote=poll_vote,
             poll_unvote=poll_unvote,
             poll_close=poll_close,
@@ -23455,6 +23472,7 @@ def _send_group_via_local_node(
     location: Optional[Dict[str, Any]] = None,
     contact: Optional[Dict[str, Any]] = None,
     poll_options: Optional[List[str]] = None,
+    poll_multiple: Optional[bool] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
@@ -23493,6 +23511,7 @@ def _send_group_via_local_node(
             location=location,
             contact=contact,
             poll_options=poll_options,
+            poll_multiple=poll_multiple,
             poll_vote=poll_vote,
             poll_unvote=poll_unvote,
             poll_close=poll_close,
@@ -23704,6 +23723,7 @@ def _send_group_poll_message(
     text: str,
     *,
     poll_options: Optional[List[str]] = None,
+    poll_multiple: Optional[bool] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
@@ -23727,6 +23747,7 @@ def _send_group_poll_message(
             send_after=send_after,
             wait=0.0,
             poll_options=poll_options,
+            poll_multiple=poll_multiple,
             poll_vote=poll_vote,
             poll_unvote=poll_unvote,
             poll_close=poll_close,
@@ -23739,6 +23760,7 @@ def _send_group_poll_message(
         send_after=send_after,
         wait=0.0,
         poll_options=poll_options,
+        poll_multiple=poll_multiple,
         poll_vote=poll_vote,
         poll_unvote=poll_unvote,
         poll_close=poll_close,
@@ -24208,6 +24230,7 @@ def cmd_group_poll(args: argparse.Namespace) -> int:
     try:
         response = _send_group_poll_message(
             args, config, args.question, poll_options=options,
+            poll_multiple=True if getattr(args, "multiple", False) else None,
             send_after=send_after,
         )
     except (NodeError, MailboxError) as exc:
@@ -24223,6 +24246,7 @@ def cmd_group_poll(args: argparse.Namespace) -> int:
         + (f" #{_safe_id_prefix(poll_id)}" if poll_id else "")
         + ": "
         + args.question
+        + (" (multiple-choice)" if getattr(args, "multiple", False) else "")
     )
     close_at = None
     if close_after_text is not None:
@@ -24268,22 +24292,35 @@ def cmd_group_vote(args: argparse.Namespace) -> int:
         print("error: this poll is closed", file=sys.stderr)
         return 2
     options = tally["options"]
-    choice = str(args.option).strip()
-    index: Optional[int] = None
-    if choice.isdigit():
-        index = int(choice) - 1
-    else:
-        for position, option in enumerate(options):
-            if option == choice:
-                index = position
-                break
-    if index is None or not 0 <= index < len(options):
+    multiple = bool(tally.get("multiple"))
+    indices: List[int] = []
+    for raw_choice in args.option:
+        choice = str(raw_choice).strip()
+        index: Optional[int] = None
+        if choice.isdigit():
+            index = int(choice) - 1
+        else:
+            for position, option in enumerate(options):
+                if option == choice:
+                    index = position
+                    break
+        if index is None or not 0 <= index < len(options):
+            print(
+                "error: option must be a number 1-"
+                f"{len(options)} or one of: {', '.join(options)}",
+                file=sys.stderr,
+            )
+            return 2
+        if index not in indices:
+            indices.append(index)
+    if not multiple and len(indices) > 1:
         print(
-            "error: option must be a number 1-"
-            f"{len(options)} or one of: {', '.join(options)}",
+            "error: this poll takes one option — it was not posted "
+            "with --multiple",
             file=sys.stderr,
         )
         return 2
+    indices.sort()
     identity = poll_identity(poll, own_hash)
     if identity is None:
         print(
@@ -24292,21 +24329,25 @@ def cmd_group_vote(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    vote: Dict[str, Any] = {
+        "target": {"author": identity[0], "sent_at": identity[1]},
+        "option": indices[0],
+    }
+    if multiple:
+        vote["options"] = indices
     try:
         response = _send_group_poll_message(
             args,
             config,
-            f"voted: {options[index]}",
-            poll_vote={
-                "target": {"author": identity[0], "sent_at": identity[1]},
-                "option": index,
-            },
+            "voted: " + ", ".join(options[index] for index in indices),
+            poll_vote=vote,
         )
     except (NodeError, MailboxError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     summary = (
-        f"voted for {options[index]!r} on {poll.get('text')!r}"
+        f"voted for {', '.join(repr(options[index]) for index in indices)}"
+        f" on {poll.get('text')!r}"
         f" in {group['name']}"
     )
     return _report_group_poll_send(args, response, summary)

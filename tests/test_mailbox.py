@@ -3151,6 +3151,25 @@ def test_seal_and_open_announcements_flag_always_carries_a_stamp():
     assert message["group"]["announcements_sent_at"] == 0.0
 
 
+def test_enqueue_multiple_poll_survives_reload(tmp_path):
+    box = Mailbox(tmp_path / "mailbox.json")
+    entry = box.enqueue(
+        to=BOB,
+        text="which days?",
+        poll_options=["Saturday", "Sunday"],
+        poll_multiple=True,
+    )
+    assert entry.poll_multiple is True
+    reloaded = Mailbox(tmp_path / "mailbox.json")
+    kept = reloaded.get_outbox(entry.id)
+    assert kept is not None
+    assert kept.poll_options == ["Saturday", "Sunday"]
+    assert kept.poll_multiple is True
+    # A multiple-choice flag without options is meaningless.
+    with pytest.raises(MailboxError):
+        box.enqueue(to=BOB, text="no poll", poll_multiple=True)
+
+
 def test_seal_and_open_carries_poll_vote():
     sender, recipient = make_identity_pair()
     blob = seal_message(
@@ -3188,6 +3207,34 @@ def test_seal_and_open_carries_poll_vote():
     message = open_message(recipient, blob)
     assert "poll_vote" not in message
     assert "poll_close" not in message
+
+
+def test_seal_and_open_carries_multiple_poll_flag():
+    sender, recipient = make_identity_pair()
+    blob = seal_message(
+        sender,
+        sender_name="alice",
+        recipient_public_key=recipient.get_public_key(),
+        message_id="msg-multi-poll",
+        text="which days?",
+        sent_at=4242.0,
+        poll_options=["Saturday", "Sunday"],
+        poll_multiple=True,
+    )
+    message = open_message(recipient, blob)
+    assert message["poll_options"] == ["Saturday", "Sunday"]
+    assert message["poll_multiple"] is True
+    # Without the flag the sealed poll reads single-choice.
+    blob = seal_message(
+        sender,
+        sender_name="alice",
+        recipient_public_key=recipient.get_public_key(),
+        message_id="msg-single-poll",
+        text="which day?",
+        sent_at=4242.0,
+        poll_options=["Saturday", "Sunday"],
+    )
+    assert "poll_multiple" not in open_message(recipient, blob)
 
 
 def test_seal_and_open_carries_poll_unvote():

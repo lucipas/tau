@@ -36,7 +36,7 @@ export interface MessageBubbleProps {
   onForward?: (message: ChatMessage, target: string) => void;
   /** Snooze a received message: re-ping about it after this many seconds. */
   onSnooze?: (message: ChatMessage, inSeconds: number) => void;
-  onVotePoll?: (message: ChatMessage, option: number) => void;
+  onVotePoll?: (message: ChatMessage, option: number | number[]) => void;
   onClosePoll?: (message: ChatMessage) => void;
   /** Add the peer from a received contact card to the registry. */
   onAddPeer?: (message: ChatMessage) => Promise<void> | void;
@@ -101,6 +101,12 @@ export default function MessageBubble({
   const pollOptions = message.poll_options ?? message.poll?.options ?? null;
   const pollClosed = message.poll?.closed ?? false;
   const myVote = message.poll?.my_vote ?? null;
+  // A multiple-choice poll reports the standing vote as a list; a
+  // single-choice one as an index. Normalise to a set either way.
+  const multiple = message.poll?.multiple ?? message.poll_multiple ?? false;
+  const myVoteSet = new Set<number>(
+    Array.isArray(myVote) ? myVote : myVote === null ? [] : [myVote],
+  );
 
   const statusLabel =
     message.status === "read"
@@ -224,15 +230,34 @@ export default function MessageBubble({
                 const count = message.poll?.counts?.[i] ?? 0;
                 const total = message.poll?.total ?? 0;
                 const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+                const selected = myVoteSet.has(i);
                 return (
                   <button
                     key={i}
                     type="button"
                     disabled={pollClosed || !onVotePoll}
-                    onClick={() => onVotePoll?.(message, i)}
-                    title={pollClosed ? "Poll closed" : `Vote for ${option}`}
+                    onClick={() => {
+                      if (!onVotePoll) return;
+                      if (!multiple) return onVotePoll(message, i);
+                      // Toggle this option in the standing set: the
+                      // set replaces the vote, and an empty set
+                      // withdraws it.
+                      const next = new Set(myVoteSet);
+                      if (next.has(i)) next.delete(i);
+                      else next.add(i);
+                      onVotePoll(message, [...next].sort((a, b) => a - b));
+                    }}
+                    title={
+                      pollClosed
+                        ? "Poll closed"
+                        : multiple
+                          ? selected
+                            ? `Remove ${option} from your vote`
+                            : `Add ${option} to your vote`
+                          : `Vote for ${option}`
+                    }
                     className={`relative overflow-hidden rounded-lg border px-2 py-1.5 text-left text-sm ${
-                      myVote === i
+                      selected
                         ? "border-cyan-400 bg-cyan-500/20 font-semibold"
                         : "border-zinc-600 bg-zinc-900/60 hover:border-zinc-400"
                     }`}
@@ -250,6 +275,7 @@ export default function MessageBubble({
               <span className="text-xs text-zinc-400">
                 {message.poll?.total ?? 0} vote{(message.poll?.total ?? 0) === 1 ? "" : "s"}
                 {pollClosed ? " · closed" : ""}
+                {multiple ? " · multiple choice" : ""}
                 {own && !pollClosed && onClosePoll && (
                   <button type="button" onClick={() => onClosePoll(message)} className="ml-2 underline hover:text-zinc-200">
                     Close poll

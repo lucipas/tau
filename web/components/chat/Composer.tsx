@@ -106,6 +106,8 @@ export interface ComposerSendOptions {
   expiresIn?: number;
   sendIn?: number;
   pollOptions?: string[];
+  /** Let voters pick several options (group polls only). */
+  pollMultiple?: boolean;
   /** The attached file is a recorded voice note, not a picked file. */
   voice?: boolean;
   /** Pin a place on the message: latitude -90..90, longitude -180..180. */
@@ -127,6 +129,8 @@ export interface ComposerProps {
   disabled?: boolean;
   /** Polls are supported for this conversation; hide the toggle otherwise. */
   allowPoll?: boolean;
+  /** Multiple-choice polls are supported; hide the checkbox otherwise. */
+  allowMultiplePoll?: boolean;
   /** Known peers for the contact picker; the Contact toggle hides when empty. */
   contactPeers?: { key: string; name: string }[];
   /** A saved draft to load into the box (set when its conversation opens). */
@@ -165,6 +169,7 @@ export default function Composer({
   onCancelEdit,
   disabled = false,
   allowPoll = false,
+  allowMultiplePoll = false,
   contactPeers,
   draftSeed,
   onSaveDraft,
@@ -175,6 +180,7 @@ export default function Composer({
   const [text, setText] = useState("");
   const [mode, setMode] = useState<"message" | "poll" | "location" | "contact">("message");
   const [pollOptions, setPollOptions] = useState<string[]>(["", ""]);
+  const [pollMultiple, setPollMultiple] = useState(false);
   const [latitude, setLatitude] = useState("");
   const [longitude, setLongitude] = useState("");
   const [placeName, setPlaceName] = useState("");
@@ -313,11 +319,13 @@ export default function Composer({
       try {
         await onSend(text.trim(), {
           pollOptions: pollOptions.map((o) => o.trim()).filter(Boolean),
+          ...(pollMultiple ? { pollMultiple: true } : {}),
           expiresIn,
           sendIn,
         });
         setText("");
         setPollOptions(["", ""]);
+        setPollMultiple(false);
         setMode("message");
       } finally {
         setSending(false);
@@ -592,6 +600,18 @@ export default function Composer({
             >
               + Add option
             </button>
+          )}
+          {allowMultiplePoll && (
+            <label className="flex items-center gap-2 text-xs text-zinc-400">
+              <input
+                type="checkbox"
+                checked={pollMultiple}
+                onChange={(e) => setPollMultiple(e.target.checked)}
+                disabled={disabled}
+                className="accent-cyan-500"
+              />
+              Let voters pick several options
+            </label>
           )}
         </div>
       ) : (

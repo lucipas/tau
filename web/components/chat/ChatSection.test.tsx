@@ -14,6 +14,8 @@ const NEW_GROUP_ID = "d".repeat(32);
 
 let saved: MessageDraft[] = [];
 let calls: string[] = [];
+/** Bodies the stubbed fetch received, in call order, for POSTs. */
+let posted: { url: string; body: unknown }[] = [];
 let reminders: Reminder[] = [];
 let reminderSeq = 0;
 /** Stored history a GET /api/messages?group=… answers with: the posts
@@ -49,6 +51,7 @@ let nextJoin: unknown = null;
  *  returns it — the serving node consumes it when it fires. */
 function stubFetch() {
   calls = [];
+  posted = [];
   saved = [];
   reminders = [];
   reminderSeq = 0;
@@ -63,6 +66,13 @@ function stubFetch() {
       const url = String(typeof input === "string" ? input : (input as Request).url ?? input);
       const method = init?.method ?? "GET";
       calls.push(`${method} ${url}`);
+      if (method === "POST") {
+        try {
+          posted.push({ url, body: JSON.parse(String(init?.body ?? "{}")) });
+        } catch {
+          posted.push({ url, body: null });
+        }
+      }
       let payload: unknown = { ok: true };
       if (url.includes("/api/reminders/cancel")) {
         const body = JSON.parse(String(init?.body ?? "{}"));
@@ -1113,5 +1123,80 @@ describe("ChatSection ignored groups", () => {
       expect(screen.getAllByText("snapshot post").length).toBeGreaterThanOrEqual(1),
     );
     expect(screen.queryByText("crew history")).toBeNull();
+  });
+});
+
+describe("ChatSection poll votes", () => {
+  const GROUP_ID = "g".repeat(32);
+
+  function renderGroupPoll(multiple = false) {
+    window.location.hash = `#chat?group=${GROUP_ID}`;
+    render(
+      <TauContext.Provider
+        value={fakeTau({
+          peers: [makePeer({ destination: PEER_HASH, name: "Alice" })],
+          messages: [
+            makeMessage({
+              id: 7,
+              wire_id: "wire-poll",
+              group: GROUP_ID,
+              group_name: "crew",
+              peer: PEER_HASH,
+              peer_name: "Alice",
+              text: "Tea or coffee?",
+              poll_options: ["Tea", "Coffee"],
+              poll_multiple: multiple,
+              poll: {
+                options: ["Tea", "Coffee"],
+                counts: [0, 0],
+                total: 0,
+                closed: false,
+                multiple,
+                voters: [],
+                my_vote: null,
+              },
+            }),
+          ],
+          groups: [
+            {
+              id: GROUP_ID,
+              name: "crew",
+              members: [],
+              created_at: 1700000000,
+              topic: "",
+              created_by_me: true,
+              can_leave: true,
+              ignored: false,
+            },
+          ],
+        })}
+      >
+        <ChatSection />
+      </TauContext.Provider>,
+    );
+  }
+
+  it("votes with 1-based option numbers", async () => {
+    renderGroupPoll();
+    await waitFor(() => expect(screen.getByText("Coffee")).toBeTruthy());
+    fireEvent.click(screen.getByText("Coffee"));
+    await waitFor(() =>
+      expect(posted).toContainEqual({
+        url: "/api/groups/vote",
+        body: { group: GROUP_ID, poll: "wire-poll", option: 2 },
+      }),
+    );
+  });
+
+  it("votes a multiple-choice set with 1-based numbers", async () => {
+    renderGroupPoll(true);
+    await waitFor(() => expect(screen.getByText("Tea")).toBeTruthy());
+    fireEvent.click(screen.getByText("Tea"));
+    await waitFor(() =>
+      expect(posted).toContainEqual({
+        url: "/api/groups/vote",
+        body: { group: GROUP_ID, poll: "wire-poll", option: [1] },
+      }),
+    );
   });
 });

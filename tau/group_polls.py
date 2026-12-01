@@ -5,7 +5,11 @@ A poll is a group message whose text is the question and whose
 normalised options a Tan poll enforces (see
 :func:`tau.tangents.tan._clean_poll_options`).  A vote is a group
 message carrying ``poll_vote``: the poll's logical identity plus the
-chosen option's index.  A close carries ``poll_close`` with the same
+chosen option's index.  A multiple-choice poll (``poll_multiple`` on
+the poll record) lets a voter pick several options: the vote then
+carries the full set in ``options`` beside the first choice in
+``option``, so a peer that predates multiple polls still counts one
+choice.  A close carries ``poll_close`` with the same
 identity.  The identity is the one reactions and retracts already
 use — the group, the poll author's destination hash, and the send
 time every leg of the poll shares — so a vote or close resolves
@@ -247,6 +251,43 @@ def _record_author(
     return author.lower()
 
 
+def _standing_vote_options(
+    vote: Dict[str, Any], options: Sequence[str], multiple: bool
+) -> Optional[List[int]]:
+    """The option indices a stored vote stands for, or ``None``.
+
+    On a multiple-choice poll a vote stands for its ``options`` set
+    when that set is usable (distinct, in range, non-empty), else it
+    falls back to its single ``option`` — the shape a peer that
+    predates multiple polls recorded.  On a single-choice poll only
+    the single ``option`` ever counts, even when the record carries
+    an ``options`` set.  ``None`` means the vote names no usable
+    option at all and counts for nothing.
+    """
+    if multiple:
+        raw = vote.get("options")
+        if isinstance(raw, list) and raw:
+            chosen = sorted(
+                {
+                    index
+                    for index in raw
+                    if isinstance(index, int)
+                    and not isinstance(index, bool)
+                    and 0 <= index < len(options)
+                }
+            )
+            if chosen:
+                return chosen
+    option = vote.get("option")
+    if (
+        isinstance(option, int)
+        and not isinstance(option, bool)
+        and 0 <= option < len(options)
+    ):
+        return [option]
+    return None
+
+
 def _poll_tally(
     messages: Sequence[Dict[str, Any]],
     poll: Dict[str, Any],
@@ -267,10 +308,14 @@ def _poll_tally(
     vote and close records out of it, while ``is_unvote`` (group
     and DM polls) picks the records that withdraw a vote.  Returns the
     options, the vote count per option, the total number of voters,
-    whether the poll is closed, and one voter record per standing
-    vote — ``{"author", "name", "option", "voted_at"}``, newest vote
-    first — plus this node's own standing vote under ``"my_vote"``
-    (an option index, or ``None``).
+    whether the poll is closed, whether it is multiple-choice, and one
+    voter record per standing vote — ``{"author", "name", "option",
+    "options", "voted_at"}``, newest vote first, where ``options`` is
+    the full set the voter stands for and ``option`` its first choice
+    — plus this node's own standing vote under ``"my_vote"`` (an
+    option index, or the list of them on a multiple-choice poll, or
+    ``None``).  On a multiple-choice poll the per-option counts can
+    sum past ``total``: one voter stands for several options.
     ``conversation_ids`` widens the conversation to several ids —
     a group poll's rename lineage — so votes, unvotes and closes
     recorded under a successor id still count toward a poll posted
@@ -278,6 +323,7 @@ def _poll_tally(
     the poll's own id.
     """
     options = _clean_poll_options(poll.get("poll_options"))
+    multiple = bool(poll.get("poll_multiple"))
     identity = poll_identity(poll, own_hash)
     conversation = poll.get(conversation_field)
     if identity is None or not isinstance(conversation, str):
@@ -286,6 +332,7 @@ def _poll_tally(
             "counts": [0] * len(options),
             "total": 0,
             "closed": False,
+            "multiple": multiple,
             "voters": [],
             "my_vote": None,
         }
@@ -349,14 +396,15 @@ def _poll_tally(
         if previous is not None and key <= previous["_key"]:
             continue
         if vote is not None:
-            option = vote["option"]
-            if not 0 <= option < len(options):
+            chosen = _standing_vote_options(vote, options, multiple)
+            if chosen is None:
                 continue
             standing[voter] = {
                 "_key": key,
                 "author": voter,
                 "name": str(record.get("from") or ""),
-                "option": option,
+                "option": chosen[0],
+                "options": chosen,
                 "voted_at": sent_at,
             }
         else:
@@ -369,6 +417,7 @@ def _poll_tally(
             "author": vote["author"],
             "name": vote["name"],
             "option": vote["option"],
+            "options": list(vote["options"]),
             "voted_at": vote["voted_at"],
         }
         for vote in sorted(
@@ -386,17 +435,21 @@ def _poll_tally(
     ]
     counts = [0] * len(options)
     for vote in voters:
-        counts[int(vote["option"])] += 1
-    my_vote = None
+        for option in vote["options"]:
+            counts[int(option)] += 1
+    my_vote: Any = None
     if own_hash is not None:
         own = standing.get(own_hash.lower())
         if own is not None:
-            my_vote = own.get("option")
+            my_vote = (
+                list(own["options"]) if multiple else own.get("option")
+            )
     return {
         "options": options,
         "counts": counts,
         "total": len(voters),
         "closed": cutoff is not None,
+        "multiple": multiple,
         "voters": voters,
         "my_vote": my_vote,
     }
