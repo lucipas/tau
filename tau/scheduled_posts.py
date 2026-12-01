@@ -1376,6 +1376,9 @@ def publish_due_scheduled_posts(
                         deadline=deadline,
                     )
                     errors = list(result.get("errors") or []) if isinstance(result, dict) else []
+                    # A peer on an older version refuses a too-new post
+                    # for good: it is not a delivery failure to retry.
+                    errors = [err for err in errors if err.get("code") != "post_too_new"]
                     unsent = (
                         tuple(str(h) for h in result.get("unsent") or [])
                         if isinstance(result, dict)

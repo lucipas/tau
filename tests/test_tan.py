@@ -15,6 +15,7 @@ from tau.cli import main
 from tau.config import TauConfig, set_node_setting
 from tau.follows import FollowListStore, build_follow_list
 from tau.identity import destination_hash, load_identity
+from tau.node import PeerRejectedError
 from tau.peers import Peer
 from tau.protocol import APP_NAME, ASPECT, MAX_MESSAGE_CHARS, ProtocolError, decode, encode
 from tau.tangents import tan as tan_module
@@ -29,6 +30,7 @@ from tau.tangents.tan import (
     MAX_GOSSIP_TTL,
     MAX_IMAGE_BYTES,
     PostError,
+    PostTooNewError,
     TanApp,
     TanError,
     _shelf_pageable_total,
@@ -418,6 +420,184 @@ def test_old_peer_rejects_post_with_alt(identities, tmp_path):
     assert (
         tan_module.hash(stripped, previous=stripped["prev"]) != post["hash"]
     )
+
+
+def _signed_post(identity, text, *, version, name, now, prev="", image=None):
+    """Hand-build and sign a post at an explicit Tan version."""
+    body = {
+        "v": version,
+        "author": author_of(identity),
+        "key": identity.get_public_key().hex(),
+        "name": name,
+        "text": text,
+        "created_at": float(now),
+        "prev": prev,
+    }
+    if image is not None:
+        body["image"] = image
+    digest = hash(body, previous=prev)
+    mesg = dict(body, hash=digest, sig=identity.sign(bytes.fromhex(digest)).hex())
+    return mesg
+
+
+def test_new_posts_carry_tan_version_2(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    post = create_post(conn, alice, "versioned", name="alice", now=1000)
+    assert post["v"] == 2
+    assert verify_post(post)["v"] == 2
+
+
+def test_v1_post_still_verifies(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    legacy = _signed_post(
+        alice, "written before the bump", version=1, name="alice", now=1000
+    )
+    verified = verify_post(legacy)
+    assert verified["v"] == 1
+    assert verified["hash"] == legacy["hash"]
+    record, is_new = store_post(conn, legacy)
+    assert is_new
+    assert record["v"] == 1
+    # The stored row re-verifies as v1: its hash is the one the author
+    # signed, not a re-stamp at this build's version.
+    assert verify_post(get_post(conn, legacy["hash"]))["hash"] == legacy["hash"]
+
+
+def test_v1_post_with_alt_verifies_on_v2_build(identities, tmp_path):
+    # A v1 post carrying alt text — the #890 era — still reads on the
+    # v2 build: the bump must not orphan the posts written before it.
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    data = _png_bytes()
+    legacy = _signed_post(
+        alice, "look at this", version=1, name="alice", now=1000,
+        image={**_image_for(data), "alt": "A tabby cat"},
+    )
+    assert verify_post(legacy)["image"]["alt"] == "A tabby cat"
+    record, is_new = store_post(conn, legacy)
+    assert is_new and record["v"] == 1
+
+
+def test_post_newer_than_supported_is_skipped_not_corrupt(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    future = _signed_post(alice, "from tomorrow", version=3, name="alice", now=1000)
+    # Not a hash mismatch and not a tamper signal: this peer simply
+    # cannot read it yet.
+    with pytest.raises(PostTooNewError, match="newer than supported version"):
+        verify_post(future)
+    with pytest.raises(PostTooNewError, match="newer than supported version"):
+        store_post(conn, future)
+    assert get_post(conn, future["hash"]) is None
+    # A malformed version is still a plain PostError, not a skip.
+    with pytest.raises(PostError, match="unsupported post version"):
+        verify_post(dict(future, v="3"))
+
+
+def test_v1_peer_skips_v2_post_as_too_new(identities, tmp_path, monkeypatch):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    post = create_post(conn, alice, "versioned", name="alice", now=1000)
+    assert post["v"] == 2
+    monkeypatch.setattr(tan_module, "TAN_VERSION", 1)
+    with pytest.raises(PostTooNewError, match="newer than supported version"):
+        verify_post(post)
+
+
+def test_post_without_version_defaults_to_legacy_v1(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    legacy = _signed_post(
+        alice, "written before versions", version=1, name="alice", now=1000
+    )
+    # The version field never reaches the wire: a post that predates
+    # versioning reads as v1, not as this build's version.
+    unversioned = {key: value for key, value in legacy.items() if key != "v"}
+    verified = verify_post(unversioned)
+    assert verified["v"] == 1
+    assert verified["hash"] == legacy["hash"]
+
+
+class _RefusingNode:
+    """Fake node whose peer refuses every post as too new."""
+
+    def __init__(self, peer):
+        self.peer = peer
+        self.registry = _FakeRegistry(peer)
+
+    def request(self, peer, path, payload, *, timeout=20.0, deadline=None):
+        raise PeerRejectedError(
+            "peer rejected the request: post too new", code="post_too_new"
+        )
+
+
+def test_publish_tags_version_refusal_not_delivery_failure(identities, tmp_path):
+    alice, bob = identities
+    config = TauConfig.resolve(data_dir=tmp_path, name="alice")
+    app = TanApp(config, alice, name="alice", gossip=False)
+    post = create_post(
+        init_db(tmp_path / "scratch.sqlite3"), alice, "hello", name="alice", now=1000
+    )
+    peer = Peer(
+        destination_hash=bytes.fromhex(author_of(bob)),
+        name="bob",
+        public_key=bob.get_public_key(),
+        first_seen=1000.0,
+        last_seen=1000.0,
+    )
+    app.node = _RefusingNode(peer)  # type: ignore[assignment]
+    result = app.publish(post, targets=[peer])
+    assert result["delivered"] == 0
+    assert result["errors"] == [
+        {
+            "peer": peer.hexhash,
+            "error": "peer rejected the request: post too new",
+            "code": "post_too_new",
+        }
+    ]
+
+
+def test_sync_skips_newer_posts_and_keeps_older_chain(identities, tmp_path, monkeypatch):
+    # Mixed-version mesh: bob posts at the current version, carol at
+    # v1.  A v1 peer skips bob's posts cleanly — no error recorded —
+    # and carol's chain still lands in full, linked and in order.
+    alice, bob = identities
+    carol = RNS.Identity()
+    source = init_db(tmp_path / "source.sqlite3")
+    create_post(source, bob, "bob one", name="bob", now=1000)
+    create_post(source, bob, "bob two", name="bob", now=1001)
+    carol_one = _signed_post(carol, "carol one", version=1, name="carol", now=1000)
+    store_post(source, carol_one)
+    carol_two = _signed_post(
+        carol, "carol two", version=1, name="carol", now=1001, prev=carol_one["hash"]
+    )
+    store_post(source, carol_two)
+
+    config = TauConfig.resolve(data_dir=tmp_path, name="alice")
+    app = TanApp(config, alice, name="alice", gossip=False)
+    peer = Peer(
+        destination_hash=bytes.fromhex(author_of(bob)),
+        name="bob",
+        public_key=bob.get_public_key(),
+        first_seen=1000.0,
+        last_seen=1000.0,
+    )
+    node = _FakeNode(peer, source)
+    app.node = node  # type: ignore[assignment]
+
+    monkeypatch.setattr(tan_module, "TAN_VERSION", 1)
+    summary = app.sync(node, authors=[author_of(bob), author_of(carol)], limit=20)
+    assert summary["stored"] == 2
+    assert summary["skipped"] == 2
+    assert summary["errors"] == []
+    assert [post["text"] for post in feed(app.connect(), author=author_of(carol))] == [
+        "carol one",
+        "carol two",
+    ]
+    assert feed(app.connect(), author=author_of(bob)) == []
+    assert get_post(app.connect(), carol_two["hash"]) is not None
 
 
 def test_rejected_upload_leaves_no_pinned_image(tmp_path):
