@@ -631,6 +631,9 @@ export default function PostCard({
                   onChange={(e) => {
                     const picked = e.target.files?.[0] ?? null;
                     setQuoteFile(picked);
+                    // A newly picked file replaces the previous image —
+                    // and its alt text, which described the old image.
+                    if (picked) setQuoteAlt("");
                     if (picked) setError(null);
                   }}
                 />

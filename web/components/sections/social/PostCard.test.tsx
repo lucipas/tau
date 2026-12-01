@@ -114,6 +114,33 @@ describe("PostCard quote composer with an image", () => {
     );
   });
 
+  it("clears the alt text when the quoted image is replaced", async () => {
+    const actions = makeActions();
+    render(<PostCard post={makePost()} actions={actions} />);
+    openQuoteComposer();
+    fireEvent.change(screen.getByLabelText("Quote text"), {
+      target: { value: "with a picture" },
+    });
+    pickImage();
+    const alt = screen.getByLabelText("Describe this image") as HTMLInputElement;
+    fireEvent.change(alt, {
+      target: { value: "A tabby cat asleep on a keyboard" },
+    });
+    // Picking another file replaces the image — the description of
+    // the first image must not ride along with the second.
+    pickImage("dog.png", "image/png", "woof");
+    expect(
+      (screen.getByLabelText("Describe this image") as HTMLInputElement).value,
+    ).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Post quote" }));
+    await waitFor(() =>
+      expect(actions.quote).toHaveBeenCalledWith(POST_HASH, "with a picture", {
+        image: { dataUrl: "data:image/png;base64,d29vZg==" },
+        imageAlt: undefined,
+      }),
+    );
+  });
+
   it("schedules a picked image with the quote", async () => {
     const actions = makeActions();
     render(<PostCard post={makePost()} actions={actions} />);

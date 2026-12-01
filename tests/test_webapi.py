@@ -16204,6 +16204,49 @@ def test_tan_post_via_api_accepts_image_alt(tmp_path):
         bridge.stop()
 
 
+def test_tan_image_alt_without_image_is_a_400(tmp_path):
+    import RNS
+
+    from tau.config import TauConfig
+    from tau.tangents.tan import TanApp, create_post, init_db
+
+    node = FakeNode()
+    node.config = TauConfig.resolve(data_dir=tmp_path, name="tester")
+    identity = RNS.Identity()
+    conn = init_db(node.config.social_db_path)
+    try:
+        post = create_post(conn, identity, "api quotable", name="tester", now=1000)
+    finally:
+        conn.close()
+    node.app = TanApp(node.config, identity, name="tester", gossip=False)
+    bridge = WebBridge(node, host="127.0.0.1", port=0)
+    bridge.start()
+    try:
+        # Alt text with no image is a validation error, not a silent
+        # drop: the caller must know the description did not survive.
+        for path, body in [
+            ("/api/tan/posts", {"text": "x", "image_alt": "A tabby cat"}),
+            (
+                "/api/tan/schedule",
+                {"text": "x", "send_in": 60, "image_alt": "A tabby cat"},
+            ),
+            ("/api/tan/drafts", {"text": "x", "image_alt": "A tabby cat"}),
+            (
+                "/api/tan/quote",
+                {
+                    "target": post["hash"],
+                    "text": "x",
+                    "image_alt": "A tabby cat",
+                },
+            ),
+        ]:
+            status, _, payload = _json(bridge, path, method="POST", body=body)
+            assert status == 400, (path, payload)
+            assert "requires an 'image'" in payload["error"]["message"]
+    finally:
+        bridge.stop()
+
+
 def test_tan_post_via_api_accepts_contact(tmp_path):
     import RNS
 

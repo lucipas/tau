@@ -817,9 +817,15 @@ def _normalize_post(mesg: Dict[str, Any], *, now: Optional[float] = None) -> Dic
         # A contact card stays post-only for the same reason: the card
         # names a peer the post points at, and a quote already names
         # the post it answers.
-        image = (
-            _clean_image(mesg["image"]) if mesg.get("image") is not None else None
-        )
+        raw_image = mesg.get("image")
+        raw_alt = raw_image.get("alt") if isinstance(raw_image, dict) else None
+        image = _clean_image(raw_image) if raw_image is not None else None
+        if raw_alt is not None and (image or {}).get("alt") != raw_alt:
+            # Like post text and names above: the author side cleans
+            # the description before signing, so a signed post whose
+            # alt is not already normalised was hand-crafted — reject
+            # it rather than silently changing what was signed.
+            raise PostError("post image alt text is not normalised")
         if kind == KIND_POST:
             location = (
                 _clean_location(mesg["location"])
@@ -1635,6 +1641,10 @@ def image_attachment_from_data_url(
     mime = detect_image_mime(data)
     if mime is None:
         raise PostError("post image must be a JPEG, PNG, GIF or WebP file")
+    # Validate the description before pinning anything: an upload
+    # refused for a bad alt must not leave unreferenced bytes in the
+    # pinned store, which pruning never touches.
+    cleaned_alt = clean_image_alt(alt)
     digest = hashlib.sha256(data).hexdigest()
     try:
         store_media(data_dir, digest, data, pinned=True)
@@ -1650,7 +1660,6 @@ def image_attachment_from_data_url(
         "image/webp": "webp",
     }[mime]
     attachment = {"sha256": digest, "size": len(data), "mime": mime, "name": f"image.{ext}"}
-    cleaned_alt = clean_image_alt(alt)
     if cleaned_alt is not None:
         attachment["alt"] = cleaned_alt
     return attachment
@@ -1691,6 +1700,9 @@ def image_attachment_from_descriptor(
     digest = sha256.lower()
     if alt is None:
         alt = value.get("alt")
+    # Validate the description before pinning anything, so a refused
+    # alt does not leave freshly pinned bytes behind.
+    cleaned_alt = clean_image_alt(alt)
     name = value.get("name")
     if (
         not isinstance(name, str)
@@ -1726,7 +1738,6 @@ def image_attachment_from_descriptor(
         log.exception("post image could not be pinned")
         raise PostError("post image could not be pinned") from exc
     attachment = {"sha256": digest, "size": len(data), "mime": mime, "name": name}
-    cleaned_alt = clean_image_alt(alt)
     if cleaned_alt is not None:
         attachment["alt"] = cleaned_alt
     return attachment

@@ -363,6 +363,88 @@ def test_image_attachment_from_upload_carries_alt(tmp_path):
         tan_module.image_attachment_from_data_url(data_url, tmp_path, alt="x" * 501)
 
 
+def test_image_alt_rejects_control_characters(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    data = _png_bytes()
+    # Escape sequences and other control characters are refused
+    # outright — never cleaned — so a signed alt can never inject
+    # terminal escape codes into a feed that prints it.
+    for bad_alt in ["A tabby\x1b[31m cat", "A\t tabby cat", "A\ntabby cat"]:
+        with pytest.raises(PostError, match="control characters"):
+            create_post(
+                conn, alice, "look at this", name="alice", now=1000,
+                image={**_image_for(data), "alt": bad_alt},
+            )
+
+
+def test_image_alt_must_be_normalised_to_verify(identities, tmp_path):
+    alice, _ = identities
+    first = init_db(tmp_path / "a.sqlite3")
+    data = _png_bytes()
+    described = create_post(
+        first, alice, "same text", name="alice", now=1000,
+        image={**_image_for(data), "alt": "A tabby cat"},
+    )
+    # A hand-crafted post whose alt was never normalised — stray
+    # whitespace the author side would have stripped — is rejected,
+    # not silently cleaned: cleaning it would change what was signed.
+    tampered = dict(
+        described, image={**described["image"], "alt": "  A tabby cat  "}
+    )
+    with pytest.raises(PostError, match="not normalised"):
+        verify_post(tampered)
+
+
+def test_old_peer_rejects_post_with_alt(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    data = _png_bytes()
+    post = create_post(
+        conn, alice, "look at this", name="alice", now=1000,
+        image={**_image_for(data), "alt": "A tabby cat"},
+    )
+    # A peer running the pre-alt build rebuilds the image descriptor
+    # without alt when it normalises the post, so the hash it
+    # recomputes differs from the signed one and the post is refused:
+    # alt-bearing posts do not reach non-upgraded peers.
+    normalized = tan_module._normalize_post(post)
+    stripped = {
+        **normalized,
+        "image": {
+            key: value for key, value in normalized["image"].items() if key != "alt"
+        },
+    }
+    assert (
+        tan_module.hash(stripped, previous=stripped["prev"]) != post["hash"]
+    )
+
+
+def test_rejected_upload_leaves_no_pinned_image(tmp_path):
+    import base64
+
+    data = _png_bytes()
+    data_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+    digest = hashlib.sha256(data).hexdigest()
+    with pytest.raises(PostError):
+        tan_module.image_attachment_from_data_url(data_url, tmp_path, alt="x" * 501)
+    assert tan_module.media_path(tmp_path, digest) is None
+
+    # The same holds for a descriptor re-attach with a bad alt: the
+    # alt is validated before the bytes are looked up or pinned, so a
+    # refused re-attach leaves nothing in the store.
+    other = _png_bytes(200)
+    other_digest = hashlib.sha256(other).hexdigest()
+    assert tan_module.media_path(tmp_path, other_digest) is None
+    with pytest.raises(PostError):
+        tan_module.image_attachment_from_descriptor(
+            {"sha256": other_digest, "name": "image.png"},
+            tmp_path,
+            alt="x" * 501,
+        )
+    assert tan_module.media_path(tmp_path, other_digest) is None
+
+
 def test_only_posts_carry_images(identities, tmp_path):
     alice, _ = identities
     conn = init_db(tmp_path / "tan.sqlite3")
