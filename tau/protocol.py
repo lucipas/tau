@@ -1016,9 +1016,11 @@ def clean_group_poll_unvote_op(value: Any) -> Optional[str]:
     """
     if not isinstance(value, str) or len(value) != 2 * GROUP_POLL_UNVOTE_OP_BYTES:
         return None
-    try:
-        bytes.fromhex(value)
-    except ValueError:
+    # bytes.fromhex skips ASCII whitespace, so a 32-character string
+    # of 30 hex digits plus two spaces would pass it — check the
+    # characters explicitly, so the id is exactly 32 hex characters
+    # as documented.
+    if any(c not in "0123456789abcdefABCDEF" for c in value):
         return None
     return value.lower()
 
