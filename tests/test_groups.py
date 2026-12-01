@@ -5271,6 +5271,64 @@ def test_send_group_message_fans_out_and_queues_offline(tmp_path):
     assert third_records[0]["id"] == queued[0].id
 
 
+def test_send_group_message_mints_one_unvote_operation_id_per_attempt(tmp_path):
+    # Issue #879: a withdrawal attempt carries one stable operation
+    # id, minted once per send, so every leg and queued retry of the
+    # attempt reads as the same attempt — while a later withdrawal
+    # mints a fresh one.  A caller that already named the attempt
+    # keeps its id.
+    node = make_node(tmp_path)
+    node.reticulum = object()  # started enough for queueing
+    group = node.groups.create(
+        "weekend", [OWN_HASH, OTHER_HASH, THIRD_HASH], created_by=OWN_HASH
+    )
+    calls = []
+
+    def fake_request(peer, path, payload, timeout, *, deadline=None):
+        calls.append((peer.hexhash, path, payload, deadline))
+        return {"ok": True}
+
+    def fake_resolve(target, timeout=10.0):
+        if target == OTHER_HASH:
+            return _stub_peer(OTHER_HASH, "bob")
+        raise NodeError("unreachable")
+
+    node._request = fake_request  # type: ignore[method-assign]
+    node.resolve_peer = fake_resolve  # type: ignore[method-assign]
+    target = {"author": OWN_HASH, "sent_at": 120.0}
+    result = node.send_group_message(
+        group, "withdrew vote", poll_unvote=dict(target)
+    )
+    assert result["ok"] is True
+    parsed = parse_group_message(calls[0][2])
+    op = parsed["poll_unvote"]["op"]
+    assert isinstance(op, str) and len(op) == 32
+    bytes.fromhex(op)
+    # The queued leg carries the same attempt id: a retry re-sends
+    # the same payload, so the copy reads as the same attempt.
+    queued = node.mailbox.outbox_list()
+    assert len(queued) == 1
+    assert queued[0].poll_unvote["op"] == op
+    # A later withdrawal mints a fresh id.
+    calls.clear()
+    result = node.send_group_message(
+        group, "withdrew vote", poll_unvote=dict(target)
+    )
+    assert result["ok"] is True
+    assert parse_group_message(calls[0][2])["poll_unvote"]["op"] != op
+    # A caller that already named the attempt keeps its id.
+    calls.clear()
+    result = node.send_group_message(
+        group,
+        "withdrew vote",
+        poll_unvote={**target, "op": "cc" * 16},
+    )
+    assert result["ok"] is True
+    assert (
+        parse_group_message(calls[0][2])["poll_unvote"]["op"] == "cc" * 16
+    )
+
+
 def test_send_group_message_does_not_retransmit_member_carried_lineage(tmp_path):
     node = make_node(tmp_path)
     node.reticulum = object()  # started enough for queueing

@@ -2253,6 +2253,79 @@ def test_retired_group_poll_unvote_marker_carries_the_sequence(tmp_path):
     )
 
 
+def test_retired_group_poll_unvote_marker_names_the_attempt(tmp_path):
+    # Issue #879: the marker compared (send time, sequence) only, so
+    # a replayed copy of a withdrawal — fresh wire id, same attempt —
+    # read as a new withdrawal once an equal-time revote outranked
+    # the marker, and the copy erased the revote in the tally.  The
+    # marker now also carries the withdrawal attempt's operation id,
+    # so the replay matches its marker independently of the vote
+    # order, while a genuinely new withdrawal mints a fresh id and
+    # never matches.
+    path = tmp_path / "mailbox.json"
+    box = Mailbox(path)
+    sender = "aa" * 32
+    group = "cc" * 16
+    op = "11" * 16
+    target = {"author": "bb" * 32, "sent_at": 100.0, "op": op}
+    assert (
+        box.record_retired_group_poll_unvote(
+            sender, group, target, 2500.0, 7
+        )
+        is True
+    )
+    # An equal-time revote with a later sequence outranks the marker
+    # in (send time, sequence) order — but the replay of the same
+    # attempt still matches by operation id.
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender,
+            group,
+            target,
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq=8,
+        )
+        is True
+    )
+    # A genuinely new withdrawal after that revote carries a fresh
+    # id: it never matches the earlier attempt's marker.
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender,
+            group,
+            {"author": "bb" * 32, "sent_at": 100.0, "op": "22" * 16},
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq=8,
+        )
+        is False
+    )
+    # A legacy withdrawal without an id still follows the old rule:
+    # the same marker does not cover a query with no id once the
+    # equal-time revote outranks it.
+    assert (
+        box.has_retired_group_poll_unvote(
+            sender,
+            group,
+            {"author": "bb" * 32, "sent_at": 100.0},
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq=8,
+        )
+        is False
+    )
+    # The op-keyed marker survives a reload.
+    reloaded = Mailbox(path)
+    assert (
+        reloaded.has_retired_group_poll_unvote(
+            sender,
+            group,
+            target,
+            latest_vote_sent_at=2500.0,
+            latest_vote_seq=8,
+        )
+        is True
+    )
+
+
 def test_group_poll_identities_bound_each_author(tmp_path):
     # One author flooding the pool with polls must not evict another
     # author's live identities.  Each author is bounded independently,

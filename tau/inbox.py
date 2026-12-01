@@ -44,6 +44,7 @@ from .protocol import (
     ProtocolError,
     _clean_group_poll_options_or_none,
     _clean_group_poll_target_or_none,
+    _clean_group_poll_unvote_or_none,
     _clean_group_poll_vote_or_none,
     clean_forwarded_from_or_none,
     clean_in_reply_to,
@@ -292,7 +293,7 @@ def _valid_record(raw: Any) -> Optional[Dict[str, Any]]:
             raw.get("poll_options")
         )
         poll_vote = _clean_group_poll_vote_or_none(raw.get("poll_vote"))
-        poll_unvote = _clean_group_poll_target_or_none(raw.get("poll_unvote"))
+        poll_unvote = _clean_group_poll_unvote_or_none(raw.get("poll_unvote"))
         poll_close = _clean_group_poll_target_or_none(raw.get("poll_close"))
         if sum(
             field is not None
