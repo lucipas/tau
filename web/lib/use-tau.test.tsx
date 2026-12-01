@@ -306,10 +306,106 @@ describe("useTau live socket", () => {
     });
     expect(result.current.messages[0]?.text).toBe("two");
     // The older refresh now resolves with the pre-vote snapshot: it
-    // must not overwrite the newer one, and it reports null.
+    // must not overwrite the newer one, and it hands back the applied
+    // snapshot instead of null.
+    let refreshAResult: Snapshot | null | undefined;
     await act(async () => {
       statusCalls[1].resolve(snapResponse("one"));
-      expect(await refreshA).toBeNull();
+      refreshAResult = await refreshA;
+    });
+    expect(refreshAResult?.messages[0]?.text).toBe("two");
+    expect(result.current.messages[0]?.text).toBe("two");
+  });
+
+  it("a newer failed refresh does not discard an older successful one", async () => {
+    const statusCalls: Array<{
+      resolve: (value: Response) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    const snapResponse = (text: string) =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify(makeSnapshot({ messages: [makeMessage({ id: 1, text })] })),
+      }) as Response;
+    fetchImpl = () => {
+      let resolve!: (value: Response) => void;
+      let reject!: (reason: unknown) => void;
+      const promise = new Promise<Response>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      statusCalls.push({ resolve, reject });
+      return promise;
+    };
+    const { result } = renderHook(() => useTau());
+    const ws = FakeWebSocket.instances[0];
+    await act(async () => {
+      ws.open();
+    });
+    await waitFor(() => expect(statusCalls).toHaveLength(1));
+    await act(async () => {
+      statusCalls[0].resolve(snapResponse("one"));
+    });
+    await waitFor(() => expect(result.current.messages[0]?.text).toBe("one"));
+
+    let refreshA: Promise<Snapshot | null>;
+    let refreshB: Promise<Snapshot | null>;
+    act(() => {
+      refreshA = result.current.refresh();
+    });
+    act(() => {
+      refreshB = result.current.refresh();
+    });
+    await waitFor(() => expect(statusCalls).toHaveLength(3));
+    // The newer refresh fails: the older one must still apply when it
+    // lands, and report its snapshot instead of null.
+    await act(async () => {
+      statusCalls[2].reject(new Error("boom"));
+      expect(await refreshB).toBeNull();
+    });
+    let refreshAResult: Snapshot | null | undefined;
+    await act(async () => {
+      statusCalls[1].resolve(snapResponse("one"));
+      refreshAResult = await refreshA;
+    });
+    expect(refreshAResult?.messages[0]?.text).toBe("one");
+    expect(result.current.messages[0]?.text).toBe("one");
+  });
+
+  it("a slow refresh is not starved by the five-second poll", { timeout: 15000 }, async () => {
+    const statusCalls: Array<{ resolve: (value: Response) => void }> = [];
+    const snapResponse = (text: string) =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify(makeSnapshot({ messages: [makeMessage({ id: 1, text })] })),
+      }) as Response;
+    fetchImpl = () => {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((r) => {
+        resolve = r;
+      });
+      statusCalls.push({ resolve });
+      return promise;
+    };
+    const { result } = renderHook(() => useTau());
+    // The socket stays CONNECTING, so the REST poll fires every five
+    // seconds while the mount refresh is still in flight.
+    await waitFor(() => expect(statusCalls).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 5500));
+    await waitFor(() => expect(statusCalls).toHaveLength(2));
+    // The poll's refresh lands first and applies...
+    await act(async () => {
+      statusCalls[1].resolve(snapResponse("two"));
+    });
+    await waitFor(() => expect(result.current.messages[0]?.text).toBe("two"));
+    // ...then the slow mount refresh resolves with the older snapshot:
+    // it must not overwrite the newer one.
+    await act(async () => {
+      statusCalls[0].resolve(snapResponse("one"));
     });
     expect(result.current.messages[0]?.text).toBe("two");
   });

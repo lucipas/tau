@@ -195,10 +195,28 @@ export function useTau(): UseTauResult {
 
   snapshotRef.current = snapshot;
 
+  // Monotonic generation for refresh(): a refresh only applies its
+  // snapshot while no newer refresh — or live snapshot event — has
+  // already applied a newer one, so two refreshes resolving out of
+  // order can never leave the older snapshot on screen (e.g. two
+  // post-vote refreshes where the second vote's refresh lands first).
+  // The last applied snapshot is kept so a superseded refresh can hand
+  // it back instead of null: a newer request failing must not discard
+  // a usable older response, and a caller waiting on a post-change
+  // refresh still sees the fresh state.
+  const refreshSeq = useRef(0);
+  const appliedSeq = useRef(0);
+  const appliedSnapshot = useRef<Snapshot | null>(null);
+
   const apply = useCallback((event: LiveEvent) => {
     const current = snapshotRef.current;
     if (event.type === "snapshot") {
-      setSnapshot((event as { snapshot: Snapshot }).snapshot);
+      const snap = (event as { snapshot: Snapshot }).snapshot;
+      // A live snapshot supersedes every refresh already in flight:
+      // their responses may predate it and must not overwrite it.
+      appliedSeq.current = refreshSeq.current;
+      appliedSnapshot.current = snap;
+      setSnapshot(snap);
       return;
     }
     if (event.type === "groups") {
@@ -228,24 +246,19 @@ export function useTau(): UseTauResult {
     }
   }, []);
 
-  // Monotonic generation: a refresh only applies its snapshot while no
-  // newer refresh has started, so two refreshes resolving out of order
-  // can never leave the older snapshot on screen (e.g. two post-vote
-  // refreshes where the second vote's refresh lands first).
-  const refreshGeneration = useRef(0);
-
   const refresh = useCallback(async (): Promise<Snapshot | null> => {
-    const generation = ++refreshGeneration.current;
+    const seq = ++refreshSeq.current;
     // A groups event that lands while this fetch is in flight carries
     // newer ignore flags than the snapshot being fetched: the fetched
     // list must not overwrite them (#784).
     const groupsSeqAtStart = groupsSeq.current;
     try {
       const snap = await getStatus();
-      // A newer refresh has started since this one: its response is
-      // fresher (or will be), so this stale snapshot must not overwrite
-      // the one a newer refresh already applied.
-      if (refreshGeneration.current !== generation) return null;
+      // A newer refresh (or live snapshot) already applied: this stale
+      // response must not overwrite it — hand back the applied snapshot
+      // instead, so a caller waiting on this refresh still sees the
+      // fresh state.
+      if (seq <= appliedSeq.current) return appliedSnapshot.current;
       let next = snap;
       if (groupsSeq.current !== groupsSeqAtStart) {
         // Keep the live flags (and any groups the live list learned
@@ -263,11 +276,13 @@ export function useTau(): UseTauResult {
       }
       setSnapshot(next);
       setError(null);
+      appliedSeq.current = seq;
+      appliedSnapshot.current = next;
       return next;
     } catch (err) {
-      // A stale refresh's failure must not overwrite the error state a
-      // newer refresh set, either.
-      if (refreshGeneration.current !== generation) return null;
+      // A newer snapshot is already on screen: this failure is moot —
+      // hand back the applied snapshot instead of an error.
+      if (seq <= appliedSeq.current) return appliedSnapshot.current;
       setError(err instanceof Error ? err.message : String(err));
       return null;
     }
