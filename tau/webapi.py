@@ -19383,6 +19383,14 @@ class _WebHandler(BaseHTTPRequestHandler):
                     400,
                 )
                 return
+        poll_multiple = body.get("poll_multiple")
+        if poll_multiple is not None and not isinstance(poll_multiple, bool):
+            self._send_json(
+                {"error": {"message": "field 'poll_multiple' must be a boolean"}},
+                head_only,
+                400,
+            )
+            return
         try:
             messages, response = self.bridge.send_group_message(
                 group.strip(),
@@ -19392,7 +19400,7 @@ class _WebHandler(BaseHTTPRequestHandler):
                 send_after=send_after,
                 reply_to=reply_to,
                 poll_options=body.get("poll_options"),
-                poll_multiple=body.get("poll_multiple"),
+                poll_multiple=poll_multiple,
                 location=body.get("location"),
                 contact=body.get("contact"),
             )
