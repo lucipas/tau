@@ -5,7 +5,7 @@
 
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fileUrl } from "@/lib/api";
 import { formatBytes, formatCountdown, formatExpiry, formatTime } from "@/lib/format";
 import { useNow } from "@/lib/use-now";
@@ -107,6 +107,21 @@ export default function MessageBubble({
   const myVoteSet = new Set<number>(
     Array.isArray(myVote) ? myVote : myVote === null ? [] : [myVote],
   );
+  // Selections made while a vote request is still in flight. Each click
+  // builds on the pending set (not the last server snapshot), so two quick
+  // toggles accumulate instead of overwriting each other. The pending set
+  // is dropped once a refreshed snapshot matches it.
+  const [pendingVote, setPendingVote] = useState<number[] | null>(null);
+  const pendingVoteRef = useRef<number[] | null>(null);
+  const serverVoteKey = [...myVoteSet].sort((a, b) => a - b).join(",");
+  useEffect(() => {
+    const pending = pendingVoteRef.current;
+    if (pending && pending.join(",") === serverVoteKey) {
+      pendingVoteRef.current = null;
+      setPendingVote(null);
+    }
+  }, [serverVoteKey]);
+  const displayedVoteSet = pendingVote ? new Set<number>(pendingVote) : myVoteSet;
 
   const statusLabel =
     message.status === "read"
@@ -230,7 +245,7 @@ export default function MessageBubble({
                 const count = message.poll?.counts?.[i] ?? 0;
                 const total = message.poll?.total ?? 0;
                 const pct = total > 0 ? Math.round((count / total) * 100) : 0;
-                const selected = myVoteSet.has(i);
+                const selected = displayedVoteSet.has(i);
                 return (
                   <button
                     key={i}
@@ -241,11 +256,16 @@ export default function MessageBubble({
                       if (!multiple) return onVotePoll(message, i);
                       // Toggle this option in the standing set: the
                       // set replaces the vote, and an empty set
-                      // withdraws it.
-                      const next = new Set(myVoteSet);
+                      // withdraws it. The base is the pending set when
+                      // one exists, so quick clicks accumulate.
+                      const base = pendingVoteRef.current ?? [...myVoteSet];
+                      const next = new Set(base);
                       if (next.has(i)) next.delete(i);
                       else next.add(i);
-                      onVotePoll(message, [...next].sort((a, b) => a - b));
+                      const sorted = [...next].sort((a, b) => a - b);
+                      pendingVoteRef.current = sorted;
+                      setPendingVote(sorted);
+                      onVotePoll(message, sorted);
                     }}
                     title={
                       pollClosed
@@ -402,6 +422,18 @@ export default function MessageBubble({
               type="button"
               disabled={!forwardTarget}
               onClick={() => { onForward?.(message, forwardTarget); setForwardOpen(false); }}
+              data-forward-target={forwardTarget}
+              className="rounded-full bg-cyan-500 px-3 py-1 text-xs font-bold text-zinc-950 disabled:opacity-40"
+            >
+              Forward
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+tForwardOpen(false); }}
               data-forward-target={forwardTarget}
               className="rounded-full bg-cyan-500 px-3 py-1 text-xs font-bold text-zinc-950 disabled:opacity-40"
             >
