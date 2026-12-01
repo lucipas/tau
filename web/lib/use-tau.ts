@@ -169,7 +169,9 @@ export interface UseTauResult {
    * when the fetch failed (the error is also on `error`) — callers
    * that must act on the fresh state, like following a successor
    * group id, check the return instead of assuming the refresh
-   * landed.
+   * landed. Only the newest started refresh applies its snapshot: a
+   * slow refresh that resolves after a newer one hands back the
+   * snapshot that is currently applied instead of overwriting it.
    */
   refresh: () => Promise<Snapshot | null>;
 }
@@ -188,6 +190,18 @@ export function useTau(): UseTauResult {
   // groups event must not replace the flags that event set with its
   // older response.
   const groupsSeq = useRef(0);
+  // Refresh ordering: each refresh takes a sequence number, and only
+  // the newest started refresh may apply its snapshot. A slow refresh
+  // that resolves after a newer one must not overwrite the newer
+  // snapshot — a vote refresh that times out of the queue still lands
+  // later, and its stale snapshot would otherwise replace the newer
+  // selection. A superseded refresh hands back the snapshot that is
+  // currently applied, so callers awaiting it still get usable state
+  // instead of null. A refresh that fails applies nothing, so a slow
+  // fetch is never starved by a newer failure.
+  const refreshSeq = useRef(0);
+  const appliedRefreshSeq = useRef(0);
+  const appliedSnapshot = useRef<Snapshot | null>(null);
   // The newest group list a groups event carried, tracked synchronously:
   // refresh() reads this instead of the snapshot ref, which only catches
   // up on the next render and could still hold pre-event flags.
@@ -232,6 +246,7 @@ export function useTau(): UseTauResult {
     // A groups event that lands while this fetch is in flight carries
     // newer ignore flags than the snapshot being fetched: the fetched
     // list must not overwrite them (#784).
+    const seq = ++refreshSeq.current;
     const groupsSeqAtStart = groupsSeq.current;
     try {
       const snap = await getStatus();
@@ -250,6 +265,14 @@ export function useTau(): UseTauResult {
         });
         next = { ...snap, groups: merged };
       }
+      if (seq <= appliedRefreshSeq.current) {
+        // A newer refresh already applied its snapshot: this one is
+        // stale. Hand back the applied snapshot so the caller still
+        // gets usable state.
+        return appliedSnapshot.current ?? snapshotRef.current;
+      }
+      appliedRefreshSeq.current = seq;
+      appliedSnapshot.current = next;
       setSnapshot(next);
       setError(null);
       return next;
