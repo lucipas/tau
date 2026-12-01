@@ -395,6 +395,12 @@ def clean_image_alt(value: Any) -> Optional[str]:
     alt = value.strip()
     if not alt:
         return None
+    if any(not char.isprintable() for char in alt):
+        # Control characters (ESC, newlines, ...) would let a signed
+        # alt inject terminal escape codes into every feed that prints
+        # it, so refuse them rather than silently rewriting the signed
+        # text.
+        raise PostError("post image alt text must not contain control characters")
     if len(alt) > MAX_IMAGE_ALT_CHARS:
         raise PostError(
             f"post image alt text of {len(alt)} characters exceeds the "
