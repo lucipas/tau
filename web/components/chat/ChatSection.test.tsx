@@ -1199,4 +1199,45 @@ describe("ChatSection poll votes", () => {
       }),
     );
   });
+
+  it("serializes rapid poll votes in click order", async () => {
+    renderGroupPoll(true);
+    await waitFor(() => expect(screen.getByText("Tea")).toBeTruthy());
+    // Hold the first vote's POST: the second click must not reach the
+    // server until the first resolves, or the earlier click could be
+    // stamped later and win the tally over the newer selection.
+    const realFetch = global.fetch as unknown as (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => Promise<Response>;
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let votePosts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(typeof input === "string" ? input : (input as Request).url ?? input);
+        if (url.includes("/api/groups/vote") && (init?.method ?? "GET") === "POST") {
+          votePosts += 1;
+          if (votePosts === 1) await firstHeld;
+        }
+        return realFetch(input, init);
+      }),
+    );
+    fireEvent.click(screen.getByText("Tea"));
+    fireEvent.click(screen.getByText("Coffee"));
+    // Both clicks happened; only the first vote may have been sent —
+    // and it is still held, so no vote reached the server yet.
+    await waitFor(() => expect(votePosts).toBe(1));
+    expect(posted.filter((p) => p.url === "/api/groups/vote")).toHaveLength(0);
+    releaseFirst();
+    await waitFor(() =>
+      expect(posted.filter((p) => p.url === "/api/groups/vote")).toHaveLength(2),
+    );
+    const votes = posted.filter((p) => p.url === "/api/groups/vote");
+    expect(votes[0].body).toEqual({ group: GROUP_ID, poll: "wire-poll", option: [1] });
+    expect(votes[1].body).toEqual({ group: GROUP_ID, poll: "wire-poll", option: [1, 2] });
+  });
 });

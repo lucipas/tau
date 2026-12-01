@@ -240,6 +240,9 @@ export default function ChatSection() {
   const ignoredHistoryInFlight = useRef(false);
   const ignoredHistoryPending = useRef(false);
   const ignoredHistoryKey = useRef<string | null>(null);
+  // One in-flight vote chain per poll: rapid toggles queue behind the
+  // previous vote instead of racing it (see handleVotePoll).
+  const voteChains = useRef(new Map<string, Promise<boolean>>());
   // The group whose fetched history stays on screen after it was
   // un-ignored while open (e.g. from another tab). The snapshot does not
   // carry its posts yet, so the history is held until a fresh snapshot
@@ -809,8 +812,8 @@ export default function ChatSection() {
   }, []);
 
   const handleVotePoll = useCallback(
-    (message: ChatMessage, option: number | number[]) => {
-      if (!selected) return;
+    (message: ChatMessage, option: number | number[]): Promise<boolean> => {
+      if (!selected) return Promise.resolve(false);
       const pollId = message.wire_id ?? String(message.id);
       // The bubble sends 0-based indices; the vote API takes
       // 1-based option numbers, like the CLI — convert here so a
@@ -818,15 +821,32 @@ export default function ChatSection() {
       const apiOption = Array.isArray(option)
         ? option.map((i) => i + 1)
         : option + 1;
-      if (selected.kind === "group") {
-        void run("Vote failed", () => voteGroupPoll(selected.key, pollId, apiOption));
-        return;
-      }
-      // A DM poll is single-choice, so the bubble only ever sends one
-      // option here; an array would mean a multiple DM poll, which
-      // does not exist.
-      if (Array.isArray(option)) return;
-      void run("Vote failed", () => voteDmPoll(selected.key, pollId, option + 1));
+      const send = (): Promise<boolean> => {
+        if (selected.kind === "group") {
+          return run("Vote failed", () => voteGroupPoll(selected.key, pollId, apiOption));
+        }
+        // A DM poll is single-choice, so the bubble only ever sends one
+        // option here; an array would mean a multiple DM poll, which
+        // does not exist.
+        if (Array.isArray(option)) return Promise.resolve(false);
+        return run("Vote failed", () => voteDmPoll(selected.key, pollId, option + 1));
+      };
+      // One poll's votes run in click order: each vote replaces the
+      // standing vote, and the send time is stamped at processing, so
+      // two concurrent requests processed out of order would let the
+      // earlier click win the tally. Chain them per poll instead, and
+      // report the result so the bubble can drop a failed vote from
+      // its pending selection.
+      const prev = voteChains.current.get(pollId) ?? Promise.resolve(true);
+      const next = prev.then(send);
+      const settled = next.catch(() => true);
+      voteChains.current.set(pollId, settled);
+      void settled.then(() => {
+        if (voteChains.current.get(pollId) === settled) {
+          voteChains.current.delete(pollId);
+        }
+      });
+      return next;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [selected],

@@ -36,7 +36,7 @@ export interface MessageBubbleProps {
   onForward?: (message: ChatMessage, target: string) => void;
   /** Snooze a received message: re-ping about it after this many seconds. */
   onSnooze?: (message: ChatMessage, inSeconds: number) => void;
-  onVotePoll?: (message: ChatMessage, option: number | number[]) => void;
+  onVotePoll?: (message: ChatMessage, option: number | number[]) => Promise<boolean> | void;
   onClosePoll?: (message: ChatMessage) => void;
   /** Add the peer from a received contact card to the registry. */
   onAddPeer?: (message: ChatMessage) => Promise<void> | void;
@@ -265,7 +265,20 @@ export default function MessageBubble({
                       const sorted = [...next].sort((a, b) => a - b);
                       pendingVoteRef.current = sorted;
                       setPendingVote(sorted);
-                      onVotePoll(message, sorted);
+                      const result = onVotePoll(message, sorted);
+                      if (result && typeof result.then === "function") {
+                        // A failed vote was never accepted: drop it
+                        // from the pending selection so the next click
+                        // builds on the server snapshot. Guard against
+                        // newer clicks — if the pending set moved on,
+                        // the failure belongs to an older selection.
+                        void result.then((ok) => {
+                          if (ok === false && pendingVoteRef.current === sorted) {
+                            pendingVoteRef.current = null;
+                            setPendingVote(null);
+                          }
+                        });
+                      }
                     }}
                     title={
                       pollClosed

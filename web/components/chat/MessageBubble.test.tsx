@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import MessageBubble, { secondsUntilTomorrowNine } from "./MessageBubble";
 import { makeMessage } from "../test-utils";
 
@@ -218,6 +218,60 @@ describe("MessageBubble", () => {
     );
     fireEvent.click(screen.getByText("Monday"));
     expect(onVotePoll).toHaveBeenLastCalledWith(expect.objectContaining({ id: 12 }), [0, 1]);
+  });
+
+  it("drops a failed vote from the pending selection", async () => {
+    const onVotePoll = vi.fn().mockResolvedValue(false);
+    render(
+      <MessageBubble
+        message={makeMessage({
+          id: 13,
+          text: "Which days?",
+          poll_options: ["Saturday", "Sunday", "Monday"],
+          poll: { options: ["Saturday", "Sunday", "Monday"], counts: [1, 0, 0], total: 1, closed: false, multiple: true, voters: [], my_vote: [0] },
+        })}
+        onVotePoll={onVotePoll}
+        now={1700000060}
+      />,
+    );
+    fireEvent.click(screen.getByText("Sunday"));
+    expect(onVotePoll).toHaveBeenLastCalledWith(expect.objectContaining({ id: 13 }), [0, 1]);
+    // The vote fails, so the pending selection clears: the next click
+    // builds on the server snapshot instead of resubmitting Sunday.
+    await waitFor(() => expect(onVotePoll).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    fireEvent.click(screen.getByText("Monday"));
+    expect(onVotePoll).toHaveBeenLastCalledWith(expect.objectContaining({ id: 13 }), [0, 2]);
+  });
+
+  it("a failed vote does not discard a newer selection", async () => {
+    let resolveFirst!: (ok: boolean) => void;
+    const first = new Promise<boolean>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const onVotePoll = vi.fn().mockReturnValueOnce(first).mockResolvedValue(true);
+    render(
+      <MessageBubble
+        message={makeMessage({
+          id: 14,
+          text: "Which days?",
+          poll_options: ["Saturday", "Sunday", "Monday"],
+          poll: { options: ["Saturday", "Sunday", "Monday"], counts: [1, 0, 0], total: 1, closed: false, multiple: true, voters: [], my_vote: [0] },
+        })}
+        onVotePoll={onVotePoll}
+        now={1700000060}
+      />,
+    );
+    fireEvent.click(screen.getByText("Sunday"));
+    fireEvent.click(screen.getByText("Monday"));
+    expect(onVotePoll).toHaveBeenLastCalledWith(expect.objectContaining({ id: 14 }), [0, 1, 2]);
+    // The first vote now fails, after the second click already moved
+    // the pending set on: the failure must not clear the newer set.
+    resolveFirst(false);
+    await waitFor(() => expect(onVotePoll).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    fireEvent.click(screen.getByText("Saturday"));
+    expect(onVotePoll).toHaveBeenLastCalledWith(expect.objectContaining({ id: 14 }), [1, 2]);
   });
 
   it("renders a location pin with an open-in-maps link", () => {
