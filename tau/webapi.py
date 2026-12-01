@@ -7593,30 +7593,48 @@ class WebBridge:
         if tally["closed"]:
             raise ValueError("this poll is closed")
         options = tally["options"]
-        choice = str(option).strip() if option is not None else ""
-        index: Optional[int] = None
-        if choice.isdigit():
-            index = int(choice) - 1
-        else:
-            for position, text in enumerate(options):
-                if text == choice:
-                    index = position
-                    break
-        if index is None or not 0 <= index < len(options):
+        multiple = bool(tally.get("multiple"))
+        if isinstance(option, list) and not option:
+            # Withdrawing a group vote has no console path yet.
+            raise ValueError("withdrawing a group poll vote is not supported")
+        choices = option if isinstance(option, list) else [option]
+        indices: List[int] = []
+        for raw_choice in choices:
+            choice = str(raw_choice).strip() if raw_choice is not None else ""
+            index: Optional[int] = None
+            if choice.isdigit():
+                index = int(choice) - 1
+            else:
+                for position, text in enumerate(options):
+                    if text == choice:
+                        index = position
+                        break
+            if index is None or not 0 <= index < len(options):
+                raise ValueError(
+                    "option must be a number 1-"
+                    f"{len(options)} or one of: {', '.join(options)}"
+                )
+            if index not in indices:
+                indices.append(index)
+        if not multiple and len(indices) > 1:
             raise ValueError(
-                "option must be a number 1-"
-                f"{len(options)} or one of: {', '.join(options)}"
+                "this poll takes one option — it was not posted "
+                "multiple-choice"
             )
+        indices.sort()
         identity = poll_identity(poll, own_hash)
         if identity is None:
             raise ValueError("this poll has no usable identity")
+        vote: Dict[str, Any] = {
+            "target": {"author": identity[0], "sent_at": identity[1]},
+            "option": indices[0],
+        }
+        if multiple:
+            vote["options"] = indices
         return self.send_group_message(
             group_record["id"],
-            f"voted: {options[index]}",
-            poll_vote={
-                "target": {"author": identity[0], "sent_at": identity[1]},
-                "option": index,
-            },
+            "voted: " + ", ".join(options[index] for index in indices),
+            poll_vote=vote,
         )
 
     def close_group_poll(
