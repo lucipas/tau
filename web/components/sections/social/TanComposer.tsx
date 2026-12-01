@@ -19,6 +19,7 @@
 import { useEffect, useRef, useState } from "react";
 import { validateContact, validatePoll } from "@/components/chat/Composer";
 import {
+  TAN_MAX_IMAGE_ALT_CHARS,
   TAN_MAX_IMAGE_BYTES,
   readFileAsDataUrl,
   type PublishTanOptions,
@@ -72,6 +73,7 @@ export interface TanComposerProps {
     sha256?: string;
     name: string;
     size: number;
+    alt?: string;
   } | null;
   /** Contact card a loaded draft carries. */
   initialContact?: { name: string; destination_hash: string } | null;
@@ -121,6 +123,9 @@ export default function TanComposer({
     name: string;
     size: number;
   } | null>(initialImage ?? null);
+  // Alt text for the attached image, prefilled from a loaded draft's
+  // image and cleared with it; sent as `imageAlt` on every submit path.
+  const [imageAlt, setImageAlt] = useState(initialImage?.alt ?? "");
   // A loaded draft's card, when its peer is still in the known list:
   // prefilled in the picker, so it can be changed like a fresh pick.
   const [contactPeer, setContactPeer] = useState(
@@ -173,6 +178,7 @@ export default function TanComposer({
     if (replyTo) {
       setFile(null);
       setImageDataUrl(null);
+      setImageAlt("");
       if (fileRef.current) fileRef.current.value = "";
       setContactPeer("");
       setAttachedContact(null);
@@ -190,6 +196,7 @@ export default function TanComposer({
     setSendIn(undefined);
     setFile(null);
     setImageDataUrl(null);
+    setImageAlt("");
     setContactPeer("");
     setAttachedContact(null);
     setLoadedContact(null);
@@ -236,6 +243,7 @@ export default function TanComposer({
         replyTo: replyTo ?? undefined,
         expiresIn,
         image,
+        imageAlt: imageAlt.trim() || undefined,
         location: location ?? undefined,
         contact,
       });
@@ -312,12 +320,13 @@ export default function TanComposer({
         image = { sha256: imageDataUrl.sha256 };
       }
       if (sendIn !== undefined) {
-        await composer.schedule(text.trim(), sendIn, { replyTo: replyTo ?? undefined, expiresIn, image, location: location ?? undefined, contact });
+        await composer.schedule(text.trim(), sendIn, { replyTo: replyTo ?? undefined, expiresIn, image, imageAlt: imageAlt.trim() || undefined, location: location ?? undefined, contact });
       } else {
         await composer.publish(text.trim(), {
           replyTo: replyTo ?? undefined,
           expiresIn,
           image,
+          imageAlt: imageAlt.trim() || undefined,
           location: location ?? undefined,
           contact,
         });
@@ -476,8 +485,10 @@ export default function TanComposer({
           onChange={(e) => {
             const picked = e.target.files?.[0] ?? null;
             setFile(picked);
-            // A newly picked file replaces a loaded draft's image.
+            // A newly picked file replaces a loaded draft's image —
+            // and its alt text, which described the old image.
             if (picked) setImageDataUrl(null);
+            if (picked) setImageAlt("");
             if (picked) setError(null);
           }}
         />
@@ -504,6 +515,7 @@ export default function TanComposer({
             // posting the poll without it.
             if (mode === "post") setFile(null);
             if (mode === "post") setImageDataUrl(null);
+            if (mode === "post") setImageAlt("");
             if (mode === "post") setLocation(null);
             if (mode === "post") {
               setContactPeer("");
@@ -648,6 +660,7 @@ export default function TanComposer({
             onClick={() => {
               setFile(null);
               setImageDataUrl(null);
+              setImageAlt("");
               if (fileRef.current) fileRef.current.value = "";
             }}
             className="ml-2 text-zinc-500 hover:text-zinc-200"
@@ -655,6 +668,22 @@ export default function TanComposer({
             Remove
           </button>
         </p>
+      )}
+      {(file || imageDataUrl) && (
+        <label className="mt-2 block">
+          <span className="text-xs font-semibold text-zinc-400">
+            Describe this image
+          </span>
+          <input
+            value={imageAlt}
+            onChange={(e) => setImageAlt(e.target.value)}
+            placeholder="Alt text for readers who can't see the image…"
+            aria-label="Describe this image"
+            maxLength={TAN_MAX_IMAGE_ALT_CHARS}
+            disabled={composer.busy}
+            className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-cyan-500"
+          />
+        </label>
       )}
       {location && (
         <p className="mt-2 text-xs text-zinc-400">

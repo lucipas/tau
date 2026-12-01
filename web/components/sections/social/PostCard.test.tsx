@@ -93,6 +93,54 @@ describe("PostCard quote composer with an image", () => {
     );
   });
 
+  it("sends alt text with a quoted image", async () => {
+    const actions = makeActions();
+    render(<PostCard post={makePost()} actions={actions} />);
+    openQuoteComposer();
+    fireEvent.change(screen.getByLabelText("Quote text"), {
+      target: { value: "with a picture" },
+    });
+    pickImage();
+    const alt = screen.getByLabelText("Describe this image") as HTMLInputElement;
+    fireEvent.change(alt, {
+      target: { value: "A tabby cat asleep on a keyboard" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Post quote" }));
+    await waitFor(() =>
+      expect(actions.quote).toHaveBeenCalledWith(POST_HASH, "with a picture", {
+        image: { dataUrl: "data:image/png;base64,aGVsbG8=" },
+        imageAlt: "A tabby cat asleep on a keyboard",
+      }),
+    );
+  });
+
+  it("clears the alt text when the quoted image is replaced", async () => {
+    const actions = makeActions();
+    render(<PostCard post={makePost()} actions={actions} />);
+    openQuoteComposer();
+    fireEvent.change(screen.getByLabelText("Quote text"), {
+      target: { value: "with a picture" },
+    });
+    pickImage();
+    const alt = screen.getByLabelText("Describe this image") as HTMLInputElement;
+    fireEvent.change(alt, {
+      target: { value: "A tabby cat asleep on a keyboard" },
+    });
+    // Picking another file replaces the image — the description of
+    // the first image must not ride along with the second.
+    pickImage("dog.png", "image/png", "woof");
+    expect(
+      (screen.getByLabelText("Describe this image") as HTMLInputElement).value,
+    ).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Post quote" }));
+    await waitFor(() =>
+      expect(actions.quote).toHaveBeenCalledWith(POST_HASH, "with a picture", {
+        image: { dataUrl: "data:image/png;base64,d29vZg==" },
+        imageAlt: undefined,
+      }),
+    );
+  });
+
   it("schedules a picked image with the quote", async () => {
     const actions = makeActions();
     render(<PostCard post={makePost()} actions={actions} />);
@@ -164,6 +212,35 @@ describe("PostCard quote composer with an image", () => {
         image: { dataUrl: "data:image/png;base64,aGVsbG8=" },
       }),
     );
+  });
+});
+
+describe("PostCard image alt text", () => {
+  it("renders the author's alt text on the attached image", () => {
+    const post = makePost();
+    post.image = {
+      sha256: "ab".repeat(32),
+      size: 5,
+      mime: "image/png",
+      name: "pic.png",
+      alt: "A tabby cat asleep on a keyboard",
+    };
+    render(<PostCard post={post} actions={makeActions()} />);
+    expect(
+      screen.getByAltText("A tabby cat asleep on a keyboard"),
+    ).toBeTruthy();
+  });
+
+  it("falls back to the generic description when a post has no alt text", () => {
+    const post = makePost();
+    post.image = {
+      sha256: "ab".repeat(32),
+      size: 5,
+      mime: "image/png",
+      name: "pic.png",
+    };
+    render(<PostCard post={post} actions={makeActions()} />);
+    expect(screen.getByAltText("Image attached to post")).toBeTruthy();
   });
 });
 

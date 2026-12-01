@@ -264,6 +264,187 @@ def test_image_rejected_when_invalid(identities, tmp_path):
             create_post(conn, alice, "x", name="alice", now=1000, image=bad)
 
 
+def test_image_alt_round_trips_on_post(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    data = _png_bytes()
+    image = {**_image_for(data), "alt": "A tabby cat asleep on a keyboard"}
+    post = create_post(conn, alice, "look at this", name="alice", now=1000, image=image)
+
+    assert post["image"] == image
+    assert verify_post(post)["image"] == image
+    stored = get_post(conn, post["hash"])
+    assert stored is not None and stored["image"] == image
+    assert [entry["image"] for entry in feed(conn, author=post["author"])] == [image]
+
+
+def test_image_alt_is_signed_with_the_post(identities, tmp_path):
+    alice, _ = identities
+    first = init_db(tmp_path / "a.sqlite3")
+    second = init_db(tmp_path / "b.sqlite3")
+    data = _png_bytes()
+    plain = create_post(
+        first, alice, "same text", name="alice", now=1000, image=_image_for(data)
+    )
+    described = create_post(
+        second, alice, "same text", name="alice", now=1000,
+        image={**_image_for(data), "alt": "A tabby cat asleep on a keyboard"},
+    )
+    assert plain["hash"] != described["hash"]
+
+    tampered = dict(described, image={**described["image"], "alt": "A dog"})
+    with pytest.raises(PostError):
+        verify_post(tampered)
+
+
+def test_image_alt_rejected_when_invalid(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    good = {**_image_for(_png_bytes()), "alt": "A tabby cat"}
+    for bad in [
+        {**good, "alt": 42},
+        {**good, "alt": "x" * 501},
+        {**good, "alt": ["a", "b"]},
+    ]:
+        with pytest.raises(PostError):
+            create_post(conn, alice, "x", name="alice", now=1000, image=bad)
+    # A blank description is dropped, not stored: the post keeps its
+    # image and renders with the generic fallback.
+    blank = create_post(
+        conn, alice, "x", name="alice", now=1000,
+        image={**good, "alt": "   "},
+    )
+    assert "alt" not in blank["image"]
+
+
+def test_image_alt_round_trips_on_quote(identities, tmp_path):
+    alice, bob = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    post = create_post(conn, alice, "original thought", name="alice", now=1000)
+    image = {**_image_for(_png_bytes()), "alt": "A tabby cat"}
+    quote = create_quote(
+        conn, bob, post["hash"], "worth sharing", name="bob", now=1001, image=image
+    )
+    assert quote["image"] == image
+    assert verify_post(quote)["image"] == image
+    stored = get_post(conn, quote["hash"])
+    assert stored is not None and stored["image"] == image
+
+
+def test_image_attachment_from_upload_carries_alt(tmp_path):
+    import base64
+
+    data = _png_bytes()
+    data_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+    attachment = tan_module.image_attachment_from_upload(
+        data_url, tmp_path, alt="A tabby cat"
+    )
+    assert attachment["alt"] == "A tabby cat"
+    assert attachment["sha256"] == hashlib.sha256(data).hexdigest()
+
+    # A descriptor re-attached by digest keeps the alt text it was
+    # saved with, unless the caller supplies a new one.
+    kept = tan_module.image_attachment_from_descriptor({**attachment}, tmp_path)
+    assert kept["alt"] == "A tabby cat"
+    replaced = tan_module.image_attachment_from_descriptor(
+        {**attachment}, tmp_path, alt="A dog"
+    )
+    assert replaced["alt"] == "A dog"
+
+    # A blank alt is dropped, and an over-long one is refused before
+    # any bytes are pinned.
+    assert (
+        tan_module.image_attachment_from_data_url(data_url, tmp_path, alt="  ").get(
+            "alt"
+        )
+        is None
+    )
+    with pytest.raises(PostError):
+        tan_module.image_attachment_from_data_url(data_url, tmp_path, alt="x" * 501)
+
+
+def test_image_alt_rejects_control_characters(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    data = _png_bytes()
+    # Escape sequences and other control characters are refused
+    # outright — never cleaned — so a signed alt can never inject
+    # terminal escape codes into a feed that prints it.
+    for bad_alt in ["A tabby\x1b[31m cat", "A\t tabby cat", "A\ntabby cat"]:
+        with pytest.raises(PostError, match="control characters"):
+            create_post(
+                conn, alice, "look at this", name="alice", now=1000,
+                image={**_image_for(data), "alt": bad_alt},
+            )
+
+
+def test_image_alt_must_be_normalised_to_verify(identities, tmp_path):
+    alice, _ = identities
+    first = init_db(tmp_path / "a.sqlite3")
+    data = _png_bytes()
+    described = create_post(
+        first, alice, "same text", name="alice", now=1000,
+        image={**_image_for(data), "alt": "A tabby cat"},
+    )
+    # A hand-crafted post whose alt was never normalised — stray
+    # whitespace the author side would have stripped — is rejected,
+    # not silently cleaned: cleaning it would change what was signed.
+    tampered = dict(
+        described, image={**described["image"], "alt": "  A tabby cat  "}
+    )
+    with pytest.raises(PostError, match="not normalised"):
+        verify_post(tampered)
+
+
+def test_old_peer_rejects_post_with_alt(identities, tmp_path):
+    alice, _ = identities
+    conn = init_db(tmp_path / "tan.sqlite3")
+    data = _png_bytes()
+    post = create_post(
+        conn, alice, "look at this", name="alice", now=1000,
+        image={**_image_for(data), "alt": "A tabby cat"},
+    )
+    # A peer running the pre-alt build rebuilds the image descriptor
+    # without alt when it normalises the post, so the hash it
+    # recomputes differs from the signed one and the post is refused:
+    # alt-bearing posts do not reach non-upgraded peers.
+    normalized = tan_module._normalize_post(post)
+    stripped = {
+        **normalized,
+        "image": {
+            key: value for key, value in normalized["image"].items() if key != "alt"
+        },
+    }
+    assert (
+        tan_module.hash(stripped, previous=stripped["prev"]) != post["hash"]
+    )
+
+
+def test_rejected_upload_leaves_no_pinned_image(tmp_path):
+    import base64
+
+    data = _png_bytes()
+    data_url = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+    digest = hashlib.sha256(data).hexdigest()
+    with pytest.raises(PostError):
+        tan_module.image_attachment_from_data_url(data_url, tmp_path, alt="x" * 501)
+    assert tan_module.media_path(tmp_path, digest) is None
+
+    # The same holds for a descriptor re-attach with a bad alt: the
+    # alt is validated before the bytes are looked up or pinned, so a
+    # refused re-attach leaves nothing in the store.
+    other = _png_bytes(200)
+    other_digest = hashlib.sha256(other).hexdigest()
+    assert tan_module.media_path(tmp_path, other_digest) is None
+    with pytest.raises(PostError):
+        tan_module.image_attachment_from_descriptor(
+            {"sha256": other_digest, "name": "image.png"},
+            tmp_path,
+            alt="x" * 501,
+        )
+    assert tan_module.media_path(tmp_path, other_digest) is None
+
+
 def test_only_posts_carry_images(identities, tmp_path):
     alice, _ = identities
     conn = init_db(tmp_path / "tan.sqlite3")
@@ -12731,3 +12912,49 @@ def test_cli_tan_publish_draft_retry_to_joins_pending_peers(
         assert list_drafts(conn) == []
     finally:
         conn.close()
+
+
+def test_cli_tan_post_with_image_alt(tmp_path, capsys):
+    data_dir = tmp_path / "alice"
+    assert main(["init", "--data-dir", str(data_dir), "--name", "alice"]) == 0
+    capsys.readouterr()
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(_png_bytes())
+    assert (
+        main(
+            [
+                "tan",
+                "post",
+                "--data-dir",
+                str(data_dir),
+                "--image",
+                str(photo),
+                "--image-alt",
+                "A tabby cat asleep on a keyboard",
+                "--no-publish",
+                "--json",
+                "look at this",
+            ]
+        )
+        == 0
+    )
+    posted = json.loads(capsys.readouterr().out)["post"]
+    assert posted["image"]["alt"] == "A tabby cat asleep on a keyboard"
+
+    # --image-alt without --image is refused before any file is read.
+    assert (
+        main(
+            [
+                "tan",
+                "post",
+                "--data-dir",
+                str(data_dir),
+                "--image-alt",
+                "A tabby cat",
+                "--no-publish",
+                "no picture",
+            ]
+        )
+        == 2
+    )
+    assert "needs --image" in capsys.readouterr().err

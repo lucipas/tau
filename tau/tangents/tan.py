@@ -199,11 +199,14 @@ MAX_SYNC_PAGES = 32
 MAX_TAN_POST_EXPIRY = 7 * 24 * 60 * 60
 
 # One image per Tan post, at most 2 MiB: the signed post carries only
-# the hash, size, mime and name, and the bytes move separately over
-# an RNS Resource when a peer asks for them, so the 8 KiB publish
-# envelope stays small.  The local media store keeps at most 64 MiB
-# of published and fetched images, pruning the least recently used.
+# the hash, size, mime and name — plus an optional alt text describing
+# the image for readers who cannot see it — and the bytes move
+# separately over an RNS Resource when a peer asks for them, so the 8
+# KiB publish envelope stays small.  The local media store keeps at most
+# 64 MiB of published and fetched images, pruning the least recently used.
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
+# Longest an image's alt text may be: a description, not a second post.
+MAX_IMAGE_ALT_CHARS = 500
 MAX_MEDIA_STORE_BYTES = 64 * 1024 * 1024
 IMAGE_MIME_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 
@@ -376,12 +379,45 @@ def _encode_options(options: Optional[Sequence[str]]) -> Optional[str]:
     return json.dumps(list(options), ensure_ascii=False)
 
 
+def clean_image_alt(value: Any) -> Optional[str]:
+    """Normalize an image's alt text: trimmed plain text, or None.
+
+    ``None`` — or a blank string — means the image carries no alt text
+    and renders with the generic fallback; anything over
+    ``MAX_IMAGE_ALT_CHARS`` characters is refused, like any other
+    malformed image field, so a peer cannot bloat the signed post with
+    an unbounded description.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise PostError("post image alt text must be a string")
+    alt = value.strip()
+    if not alt:
+        return None
+    if any(not char.isprintable() for char in alt):
+        # Control characters (ESC, newlines, ...) would let a signed
+        # alt inject terminal escape codes into every feed that prints
+        # it, so refuse them rather than silently rewriting the signed
+        # text.
+        raise PostError("post image alt text must not contain control characters")
+    if len(alt) > MAX_IMAGE_ALT_CHARS:
+        raise PostError(
+            f"post image alt text of {len(alt)} characters exceeds the "
+            f"{MAX_IMAGE_ALT_CHARS} character limit"
+        )
+    return alt
+
+
 def _clean_image(value: Any) -> Dict[str, Any]:
     """Validate a Tan post image attachment: ``{sha256, size, mime, name}``.
 
     The bytes are never in the post — only the digest, size, mime and
     a bare file name — so a peer that wants the image fetches it by
-    digest and re-checks the hash before trusting it.
+    digest and re-checks the hash before trusting it.  An optional
+    ``alt`` describes the image for readers who cannot see it; it
+    rides inside this dict, so it is signed with the post like the
+    rest of the attachment and dropped when blank.
     """
     if not isinstance(value, dict):
         raise PostError("post image must be an object")
@@ -411,12 +447,16 @@ def _clean_image(value: Any) -> Dict[str, Any]:
         or sanitize_file_name(name) != name
     ):
         raise PostError("post image name must be a safe bare file name")
-    return {
+    cleaned = {
         "sha256": sha256.lower(),
         "size": size,
         "mime": mime,
         "name": name,
     }
+    alt = clean_image_alt(value.get("alt"))
+    if alt is not None:
+        cleaned["alt"] = alt
+    return cleaned
 
 
 def _encode_image(image: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -777,9 +817,15 @@ def _normalize_post(mesg: Dict[str, Any], *, now: Optional[float] = None) -> Dic
         # A contact card stays post-only for the same reason: the card
         # names a peer the post points at, and a quote already names
         # the post it answers.
-        image = (
-            _clean_image(mesg["image"]) if mesg.get("image") is not None else None
-        )
+        raw_image = mesg.get("image")
+        raw_alt = raw_image.get("alt") if isinstance(raw_image, dict) else None
+        image = _clean_image(raw_image) if raw_image is not None else None
+        if raw_alt is not None and (image or {}).get("alt") != raw_alt:
+            # Like post text and names above: the author side cleans
+            # the description before signing, so a signed post whose
+            # alt is not already normalised was hand-crafted — reject
+            # it rather than silently changing what was signed.
+            raise PostError("post image alt text is not normalised")
         if kind == KIND_POST:
             location = (
                 _clean_location(mesg["location"])
@@ -1563,7 +1609,7 @@ def detect_image_mime(data: bytes) -> Optional[str]:
 
 
 def image_attachment_from_data_url(
-    value: Any, data_dir: Union[str, Path]
+    value: Any, data_dir: Union[str, Path], *, alt: Optional[str] = None
 ) -> Dict[str, Any]:
     """Decode a base64 data-URL image upload into a Tan attachment dict.
 
@@ -1571,8 +1617,9 @@ def image_attachment_from_data_url(
     GIF or WebP by magic bytes, 1 byte .. ``MAX_IMAGE_BYTES`` — then
     stores the bytes pinned in the local media store, so the author can
     serve them when a peer asks.  Returns the ``{sha256, size, mime,
-    name}`` descriptor the signed post carries; the bytes themselves
-    never go in the post.  Raises :class:`PostError` on bad input.
+    name}`` descriptor the signed post carries, plus the optional
+    ``alt`` text when one is given; the bytes themselves never go in
+    the post.  Raises :class:`PostError` on bad input.
     """
     if not isinstance(value, str) or not value.startswith("data:"):
         raise PostError("post image must be a base64 data URL")
@@ -1594,6 +1641,10 @@ def image_attachment_from_data_url(
     mime = detect_image_mime(data)
     if mime is None:
         raise PostError("post image must be a JPEG, PNG, GIF or WebP file")
+    # Validate the description before pinning anything: an upload
+    # refused for a bad alt must not leave unreferenced bytes in the
+    # pinned store, which pruning never touches.
+    cleaned_alt = clean_image_alt(alt)
     digest = hashlib.sha256(data).hexdigest()
     try:
         store_media(data_dir, digest, data, pinned=True)
@@ -1608,11 +1659,14 @@ def image_attachment_from_data_url(
         "image/gif": "gif",
         "image/webp": "webp",
     }[mime]
-    return {"sha256": digest, "size": len(data), "mime": mime, "name": f"image.{ext}"}
+    attachment = {"sha256": digest, "size": len(data), "mime": mime, "name": f"image.{ext}"}
+    if cleaned_alt is not None:
+        attachment["alt"] = cleaned_alt
+    return attachment
 
 
 def image_attachment_from_descriptor(
-    value: Any, data_dir: Union[str, Path]
+    value: Any, data_dir: Union[str, Path], *, alt: Optional[str] = None
 ) -> Dict[str, Any]:
     """Re-attach an image the caller already holds by digest.
 
@@ -1628,6 +1682,11 @@ def image_attachment_from_descriptor(
     Returns the ``{sha256, size, mime, name}`` descriptor the signed
     post carries.  Raises :class:`PostError` on bad input or missing
     bytes.
+
+    An *alt* given here replaces the description; without one, the
+    descriptor's own ``alt`` — the text a draft's image was saved
+    with — is kept, so re-attaching a draft image by digest does not
+    silently drop its description.
     """
     if not isinstance(value, dict):
         raise PostError("post image must be an object with a sha256")
@@ -1639,6 +1698,11 @@ def image_attachment_from_descriptor(
     except ValueError as exc:
         raise PostError("post image sha256 must be a 64 character hex digest") from exc
     digest = sha256.lower()
+    if alt is None:
+        alt = value.get("alt")
+    # Validate the description before pinning anything, so a refused
+    # alt does not leave freshly pinned bytes behind.
+    cleaned_alt = clean_image_alt(alt)
     name = value.get("name")
     if (
         not isinstance(name, str)
@@ -1673,11 +1737,15 @@ def image_attachment_from_descriptor(
     except OSError as exc:
         log.exception("post image could not be pinned")
         raise PostError("post image could not be pinned") from exc
-    return {"sha256": digest, "size": len(data), "mime": mime, "name": name}
+    attachment = {"sha256": digest, "size": len(data), "mime": mime, "name": name}
+    if cleaned_alt is not None:
+        attachment["alt"] = cleaned_alt
+    return attachment
 
 
 def image_attachment_from_upload(
-    value: Any, data_dir: Union[str, Path], *, allow_descriptor: bool = True
+    value: Any, data_dir: Union[str, Path], *, allow_descriptor: bool = True,
+    alt: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Decode an image upload in either form the console sends.
 
@@ -1694,16 +1762,19 @@ def image_attachment_from_upload(
     draft-only image by reference; anyone else must send the bytes.
     Saving a draft keeps descriptors allowed (the draft stays local),
     so only the publish and schedule paths pass false.
+
+    An *alt* describes the image for readers who cannot see it; it
+    rides the returned descriptor, so it is signed with the post.
     """
     if isinstance(value, str):
-        return image_attachment_from_data_url(value, data_dir)
+        return image_attachment_from_data_url(value, data_dir, alt=alt)
     if isinstance(value, dict):
         if not allow_descriptor:
             raise PostError(
                 "a draft image descriptor can only be attached by a "
                 "local client; send the image bytes instead"
             )
-        return image_attachment_from_descriptor(value, data_dir)
+        return image_attachment_from_descriptor(value, data_dir, alt=alt)
     raise PostError("post image must be a base64 data URL or an object with a sha256")
 
 

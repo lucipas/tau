@@ -380,6 +380,7 @@ from .tangents.tan import (
     author_stats,
     author_timeline,
     claim_draft,
+    clean_image_alt,
     clean_list_name,
     clean_tag,
     create_list,
@@ -3940,6 +3941,13 @@ def build_parser() -> argparse.ArgumentParser:
         "and the bytes are fetched on demand with `tau tan media`",
     )
     tan_post.add_argument(
+        "--image-alt",
+        default=None,
+        metavar="TEXT",
+        help="describe the attached image for readers who cannot see it "
+        "(plain text, at most 500 characters; needs --image)",
+    )
+    tan_post.add_argument(
         "--location",
         default=None,
         metavar="LAT,LON [NAME]",
@@ -4043,6 +4051,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="attach one image to the draft (JPEG, PNG, GIF or WebP, at most "
         "2 MiB) — the signed post carries its hash, size, mime and name, "
         "and the bytes are fetched on demand with `tau tan media`",
+    )
+    tan_draft.add_argument(
+        "--image-alt",
+        default=None,
+        metavar="TEXT",
+        help="describe the attached image for readers who cannot see it "
+        "(plain text, at most 500 characters; needs --image)",
     )
     tan_draft.add_argument(
         "--location",
@@ -4180,6 +4195,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="attach one image to the quote (JPEG, PNG, GIF or WebP, at most "
         "2 MiB) — the signed quote carries its hash, size, mime and name, "
         "and the bytes are fetched on demand with `tau tan media`",
+    )
+    tan_quote.add_argument(
+        "--image-alt",
+        default=None,
+        metavar="TEXT",
+        help="describe the attached image for readers who cannot see it "
+        "(plain text, at most 500 characters; needs --image)",
     )
     tan_quote.add_argument(
         "--to",
@@ -6120,15 +6142,24 @@ def _detect_image_mime(data: bytes) -> Optional[str]:
     return None
 
 
-def _read_image(path: Path, data_dir: Path) -> Dict[str, Any]:
+def _read_image(path: Path, data_dir: Path, alt: Optional[str] = None) -> Dict[str, Any]:
     """Read, validate and store an image for a Tan post.
 
     Returns the attachment dict the signed post carries — hash, size,
     mime and name.  The bytes go into the local media store first, so
-    the author can serve them when a peer asks.
+    the author can serve them when a peer asks.  An *alt* describes
+    the image for readers who cannot see it; it is validated before
+    any bytes are read, so a refused description leaves nothing
+    pinned in the media store.
     """
     from .protocol import sanitize_file_name
 
+    cleaned_alt = None
+    if alt is not None:
+        try:
+            cleaned_alt = clean_image_alt(alt)
+        except PostError as exc:
+            raise NodeError(str(exc)) from exc
     source = Path(path).expanduser()
     try:
         data = source.read_bytes()
@@ -6153,7 +6184,10 @@ def _read_image(path: Path, data_dir: Path) -> Dict[str, Any]:
         store_media(data_dir, digest, data, pinned=True)
     except TanError as exc:
         raise NodeError(str(exc)) from exc
-    return {"sha256": digest, "size": len(data), "mime": mime, "name": name}
+    attachment = {"sha256": digest, "size": len(data), "mime": mime, "name": name}
+    if cleaned_alt is not None:
+        attachment["alt"] = cleaned_alt
+    return attachment
 
 
 # -- commands --------------------------------------------------------------
@@ -6393,6 +6427,8 @@ def _print_tan_image(post: Dict[str, Any]) -> None:
         f"  🖼 {image.get('name')} ({size_text}, {image.get('mime')}) — "
         f"download with `tau tan media {image.get('sha256')}`"
     )
+    if isinstance(image.get("alt"), str) and image["alt"]:
+        print(f"  alt: {image['alt']}")
 
 
 def _print_tan_location(post: Dict[str, Any], indent: str = "  ") -> None:
@@ -7192,6 +7228,11 @@ def cmd_tan_post(args: argparse.Namespace) -> int:
             return 2
     expires_at = time.time() + expire_seconds if expire_text is not None else None
 
+    if getattr(args, "image_alt", None) is not None and getattr(
+        args, "image", None
+    ) is None:
+        print("error: --image-alt needs --image", file=sys.stderr)
+        return 2
     image = None
     if getattr(args, "image", None) is not None:
         if reply_to is not None:
@@ -7201,7 +7242,9 @@ def cmd_tan_post(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        image = _read_image(args.image, config.data_dir)
+        image = _read_image(
+            args.image, config.data_dir, alt=getattr(args, "image_alt", None)
+        )
     elif getattr(args, "image_attachment", None) is not None:
         # A stored attachment, handed over by publish-draft: the
         # descriptor was validated at save time and re-checked there,
@@ -7532,9 +7575,16 @@ def cmd_tan_draft(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    if getattr(args, "image_alt", None) is not None and getattr(
+        args, "image", None
+    ) is None:
+        print("error: --image-alt needs --image", file=sys.stderr)
+        return 2
     image = None
     if getattr(args, "image", None) is not None:
-        image = _read_image(args.image, config.data_dir)
+        image = _read_image(
+            args.image, config.data_dir, alt=getattr(args, "image_alt", None)
+        )
     location = None
     if getattr(args, "location", None) is not None:
         location = _location_from_args(args)
@@ -8205,9 +8255,16 @@ def cmd_tan_quote(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+    if getattr(args, "image_alt", None) is not None and getattr(
+        args, "image", None
+    ) is None:
+        print("error: --image-alt needs --image", file=sys.stderr)
+        return 2
     image = None
     if getattr(args, "image", None) is not None:
-        image = _read_image(args.image, config.data_dir)
+        image = _read_image(
+            args.image, config.data_dir, alt=getattr(args, "image_alt", None)
+        )
 
     if delay_text is not None:
         try:

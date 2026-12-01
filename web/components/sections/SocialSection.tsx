@@ -92,6 +92,7 @@ export default function SocialSection() {
     sha256?: string;
     name: string;
     size: number;
+    alt?: string;
   } | null>(null);
   /** Selection generation for draft loads: each load takes the next
    *  number, and only the latest load may commit its draft, image,
@@ -156,7 +157,7 @@ export default function SocialSection() {
    *  overwrite a newer selection. */
   async function loadDraft(draft: TanDraft) {
     const generation = ++draftLoadGeneration.current;
-    let image: { dataUrl?: string; sha256?: string; name: string; size: number } | null =
+    let image: { dataUrl?: string; sha256?: string; name: string; size: number; alt?: string } | null =
       null;
     if (draft.image) {
       const dataUrl = await fetchTanImageDataUrl(draft.image.sha256).catch(
@@ -167,6 +168,7 @@ export default function SocialSection() {
           dataUrl,
           name: draft.image.name ?? "image",
           size: draft.image.size ?? 0,
+          alt: draft.image.alt,
         };
       } else {
         // Bytes unreachable from this console (loopback-gated media
@@ -176,6 +178,7 @@ export default function SocialSection() {
           sha256: draft.image.sha256,
           name: draft.image.name ?? "image",
           size: draft.image.size ?? 0,
+          alt: draft.image.alt,
         };
       }
     }
