@@ -185,7 +185,7 @@ export default function ThreadView({
         editing={editing}
         onCancelEdit={() => onEditingChange?.(null)}
         allowPoll
-        allowMultiplePoll
+        allowMultiplePoll={conversation.kind !== "group"}
         // Locked for new posts, but an edit of your own earlier message
         // still goes through — the send path allows it, and the composer
         // is the edit's only submit button.
