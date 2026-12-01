@@ -10181,9 +10181,12 @@ class TanApp:
                     # not a delivery failure.
                     unsent = [getattr(p, "hexhash", "?") for p in peers[index:]]
                     break
-                errors.append(
-                    {"peer": getattr(peer, "hexhash", "?"), "error": str(exc)}
-                )
+                entry = {"peer": getattr(peer, "hexhash", "?"), "error": str(exc)}
+                if getattr(exc, "code", None) == "post_too_new":
+                    # A version refusal, not a delivery failure: the
+                    # caller must not retry the peer for this post.
+                    entry["code"] = "post_too_new"
+                errors.append(entry)
         return {
             "delivered": delivered,
             "peers": len(peers),
