@@ -259,6 +259,220 @@ describe("useTau live socket", () => {
     expect(result.current.groups[0].ignored).toBe(true);
   });
 
+  it("a stale refresh resolving after a newer one never overwrites it", async () => {
+    // One deferred response per GET /api/status, in call order.
+    const statusCalls: Array<{ resolve: (value: Response) => void }> = [];
+    const snapResponse = (text: string) =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify(makeSnapshot({ messages: [makeMessage({ id: 1, text })] })),
+      }) as Response;
+    fetchImpl = () => {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((r) => {
+        resolve = r;
+      });
+      statusCalls.push({ resolve });
+      return promise;
+    };
+    const { result } = renderHook(() => useTau());
+    const ws = FakeWebSocket.instances[0];
+    await act(async () => {
+      ws.open();
+    });
+    // The mount refresh lands first, so the thread is on screen.
+    await waitFor(() => expect(statusCalls).toHaveLength(1));
+    await act(async () => {
+      statusCalls[0].resolve(snapResponse("one"));
+    });
+    await waitFor(() => expect(result.current.messages[0]?.text).toBe("one"));
+
+    // Two refreshes start in order — the post-vote refreshes of two
+    // serialized votes — then resolve in reverse order.
+    let refreshA: Promise<Snapshot | null>;
+    let refreshB: Promise<Snapshot | null>;
+    act(() => {
+      refreshA = result.current.refresh();
+    });
+    act(() => {
+      refreshB = result.current.refresh();
+    });
+    await waitFor(() => expect(statusCalls).toHaveLength(3));
+    await act(async () => {
+      statusCalls[2].resolve(snapResponse("two"));
+      await refreshB;
+    });
+    expect(result.current.messages[0]?.text).toBe("two");
+    // The older refresh now resolves with the pre-vote snapshot: it
+    // must not overwrite the newer one, and it hands back the applied
+    // snapshot instead of null.
+    let refreshAResult: Snapshot | null | undefined;
+    await act(async () => {
+      statusCalls[1].resolve(snapResponse("one"));
+      refreshAResult = await refreshA;
+    });
+    expect(refreshAResult?.messages[0]?.text).toBe("two");
+    expect(result.current.messages[0]?.text).toBe("two");
+  });
+
+  it("a newer failed refresh does not discard an older successful one", async () => {
+    const statusCalls: Array<{
+      resolve: (value: Response) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    const snapResponse = (text: string) =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify(makeSnapshot({ messages: [makeMessage({ id: 1, text })] })),
+      }) as Response;
+    fetchImpl = () => {
+      let resolve!: (value: Response) => void;
+      let reject!: (reason: unknown) => void;
+      const promise = new Promise<Response>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      statusCalls.push({ resolve, reject });
+      return promise;
+    };
+    const { result } = renderHook(() => useTau());
+    const ws = FakeWebSocket.instances[0];
+    await act(async () => {
+      ws.open();
+    });
+    await waitFor(() => expect(statusCalls).toHaveLength(1));
+    await act(async () => {
+      statusCalls[0].resolve(snapResponse("one"));
+    });
+    await waitFor(() => expect(result.current.messages[0]?.text).toBe("one"));
+
+    let refreshA: Promise<Snapshot | null>;
+    let refreshB: Promise<Snapshot | null>;
+    act(() => {
+      refreshA = result.current.refresh();
+    });
+    act(() => {
+      refreshB = result.current.refresh();
+    });
+    await waitFor(() => expect(statusCalls).toHaveLength(3));
+    // The newer refresh fails: the older one must still apply when it
+    // lands, and report its snapshot instead of null.
+    await act(async () => {
+      statusCalls[2].reject(new Error("boom"));
+      expect(await refreshB).toBeNull();
+    });
+    let refreshAResult: Snapshot | null | undefined;
+    await act(async () => {
+      statusCalls[1].resolve(snapResponse("one"));
+      refreshAResult = await refreshA;
+    });
+    expect(refreshAResult?.messages[0]?.text).toBe("one");
+    expect(result.current.messages[0]?.text).toBe("one");
+  });
+
+  it("a slow refresh is not starved by the five-second poll", { timeout: 15000 }, async () => {
+    const statusCalls: Array<{ resolve: (value: Response) => void }> = [];
+    const snapResponse = (text: string) =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify(makeSnapshot({ messages: [makeMessage({ id: 1, text })] })),
+      }) as Response;
+    fetchImpl = () => {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((r) => {
+        resolve = r;
+      });
+      statusCalls.push({ resolve });
+      return promise;
+    };
+    const { result } = renderHook(() => useTau());
+    // The socket stays CONNECTING, so the REST poll fires every five
+    // seconds while the mount refresh is still in flight.
+    await waitFor(() => expect(statusCalls).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 5500));
+    await waitFor(() => expect(statusCalls).toHaveLength(2));
+    // The poll's refresh lands first and applies...
+    await act(async () => {
+      statusCalls[1].resolve(snapResponse("two"));
+    });
+    await waitFor(() => expect(result.current.messages[0]?.text).toBe("two"));
+    // ...then the slow mount refresh resolves with the older snapshot:
+    // it must not overwrite the newer one.
+    await act(async () => {
+      statusCalls[0].resolve(snapResponse("one"));
+    });
+    expect(result.current.messages[0]?.text).toBe("two");
+  });
+
+  it("a delayed pre-join socket snapshot does not discard the post-join refresh", async () => {
+    const group: Group = {
+      id: "g".repeat(32),
+      name: "crew",
+      members: [],
+      created_at: 900,
+      topic: "",
+      created_by_me: true,
+      can_leave: false,
+      ignored: false,
+    };
+    const statusCalls: Array<{ resolve: (value: Response) => void }> = [];
+    const snapResponse = (groups: Group[]) =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(makeSnapshot({ groups })),
+      }) as Response;
+    fetchImpl = () => {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((r) => {
+        resolve = r;
+      });
+      statusCalls.push({ resolve });
+      return promise;
+    };
+    const { result } = renderHook(() => useTau());
+    const ws = FakeWebSocket.instances[0];
+    await act(async () => {
+      ws.open();
+    });
+    // The mount refresh lands with the pre-join snapshot.
+    await waitFor(() => expect(statusCalls).toHaveLength(1));
+    await act(async () => {
+      statusCalls[0].resolve(snapResponse([]));
+    });
+    await waitFor(() => expect(result.current.messages).toHaveLength(1));
+    expect(result.current.groups).toHaveLength(0);
+
+    // The join completes and its refresh starts...
+    let postJoin: Promise<Snapshot | null>;
+    act(() => {
+      postJoin = result.current.refresh();
+    });
+    await waitFor(() => expect(statusCalls).toHaveLength(2));
+    // ...but a delayed socket frame carrying the pre-join snapshot
+    // arrives before the refresh resolves.
+    await act(async () => {
+      ws.receive({ type: "snapshot", snapshot: makeSnapshot({ groups: [] }) });
+    });
+    expect(result.current.groups).toHaveLength(0);
+    // The post-join refresh must still apply: the frame's arrival is
+    // no proof its snapshot is newer than the refresh's.
+    let postJoinResult: Snapshot | null | undefined;
+    await act(async () => {
+      statusCalls[1].resolve(snapResponse([group]));
+      postJoinResult = await postJoin;
+    });
+    expect(postJoinResult?.groups).toHaveLength(1);
+    expect(result.current.groups).toHaveLength(1);
+    expect(result.current.groups[0].id).toBe(group.id);
+  });
+
   it("falls back to REST when WebSocket is unavailable", async () => {
     vi.unstubAllGlobals();
     vi.stubGlobal(

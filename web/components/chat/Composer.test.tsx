@@ -98,6 +98,27 @@ describe("Composer", () => {
     );
   });
 
+  it("offers multiple choice for group polls and sends the flag", async () => {
+    const onSend = vi.fn();
+    render(<Composer allowPoll allowMultiplePoll onSend={onSend} onSendFile={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: /Poll/ }));
+    fireEvent.change(screen.getByLabelText("Poll question"), { target: { value: "Which days?" } });
+    fireEvent.change(screen.getByLabelText("Poll option 1"), { target: { value: "Saturday" } });
+    fireEvent.change(screen.getByLabelText("Poll option 2"), { target: { value: "Sunday" } });
+    fireEvent.click(screen.getByLabelText(/several options/));
+    fireEvent.click(screen.getByText("Post poll"));
+    expect(onSend).toHaveBeenCalledWith(
+      "Which days?",
+      expect.objectContaining({ pollOptions: ["Saturday", "Sunday"], pollMultiple: true }),
+    );
+  });
+
+  it("hides the multiple-choice checkbox for DM polls", () => {
+    render(<Composer allowPoll onSend={() => undefined} onSendFile={() => undefined} />);
+    fireEvent.click(screen.getByRole("button", { name: /Poll/ }));
+    expect(screen.queryByLabelText(/several options/)).toBeNull();
+  });
+
   it("validates location pins before sending", async () => {
     const onSend = vi.fn();
     render(<Composer onSend={onSend} onSendFile={() => undefined} />);

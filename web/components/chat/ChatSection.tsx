@@ -107,6 +107,14 @@ function draftKeyFor(kind: "peer" | "group" | "channel", target: string): string
   return `${kind === "group" ? "group" : kind === "channel" ? "channel" : "dm"}:${target}`;
 }
 
+// Per-poll vote chains, kept at module scope so a vote still in flight
+// survives leaving Chat and coming back: a ref would die with the
+// unmounted ChatSection, and a fresh chain could then let a newer vote
+// be processed before the older one. Poll ids (wire ids) are unique per
+// poll message, so the poll id alone is the key; settled chains are
+// dropped so the map stays small.
+const voteChains = new Map<string, Promise<boolean>>();
+
 export default function ChatSection() {
   const tau = useTauContext();
   const { peer: selectedPeer, group: selectedGroup, navigate } = useHash();
@@ -708,6 +716,7 @@ export default function ChatSection() {
         expiresIn: opts.expiresIn,
         sendIn: opts.sendIn,
         pollOptions: opts.pollOptions,
+        pollMultiple: opts.pollMultiple,
         location: opts.location,
         contact: opts.contact,
       };
@@ -808,14 +817,59 @@ export default function ChatSection() {
   }, []);
 
   const handleVotePoll = useCallback(
-    (message: ChatMessage, option: number) => {
-      if (!selected) return;
+    (message: ChatMessage, option: number | number[]): Promise<boolean> => {
+      if (!selected) return Promise.resolve(false);
       const pollId = message.wire_id ?? String(message.id);
-      void run("Vote failed", () =>
-        selected.kind === "group"
-          ? voteGroupPoll(selected.key, pollId, option)
-          : voteDmPoll(selected.key, pollId, option),
-      );
+      // The bubble sends 0-based indices; the vote API takes
+      // 1-based option numbers, like the CLI — convert here so a
+      // click on the first option votes for it instead of failing.
+      const apiOption = Array.isArray(option)
+        ? option.map((i) => i + 1)
+        : option + 1;
+      const send = (): Promise<boolean> => {
+        let request: Promise<unknown>;
+        if (selected.kind === "group") {
+          request = voteGroupPoll(selected.key, pollId, apiOption);
+        } else if (Array.isArray(option)) {
+          // A DM poll is single-choice, so the bubble only ever sends
+          // one option here; an array would mean a multiple DM poll,
+          // which does not exist.
+          return Promise.resolve(false);
+        } else {
+          request = voteDmPoll(selected.key, pollId, option + 1);
+        }
+        setError(null);
+        return request.then(
+          () => {
+            // Refresh the thread, but do not let a stalled refresh
+            // hold the per-poll queue: the refresh has no timeout of
+            // its own, so the next vote chains on this request, not
+            // on the refresh.
+            void tau.refresh().catch(() => undefined);
+            return true;
+          },
+          (err) => {
+            setError(`Vote failed: ${err instanceof Error ? err.message : String(err)}`);
+            return false;
+          },
+        );
+      };
+      // One poll's votes run in click order: each vote replaces the
+      // standing vote, and the send time is stamped at processing, so
+      // two concurrent requests processed out of order would let the
+      // earlier click win the tally. Chain them per poll instead, and
+      // report the result so the bubble can drop a failed vote from
+      // its pending selection.
+      const prev = voteChains.get(pollId) ?? Promise.resolve(true);
+      const next = prev.then(send);
+      const settled = next.catch(() => true);
+      voteChains.set(pollId, settled);
+      void settled.then(() => {
+        if (voteChains.get(pollId) === settled) {
+          voteChains.delete(pollId);
+        }
+      });
+      return next;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [selected],

@@ -867,8 +867,10 @@ class OutboxEntry:
     # Group-poll context: when present, this leg is a poll, a vote on
     # one, a withdrawal of a vote, or a close — a retry re-sends the
     # same poll payload instead of plain chat (see
-    # ``TauNode._deliver_entry``).
+    # ``TauNode._deliver_entry``).  ``poll_multiple`` marks a poll
+    # multiple-choice; it only rides with ``poll_options``.
     poll_options: Optional[List[str]] = None
+    poll_multiple: Optional[bool] = None
     poll_vote: Optional[Dict[str, Any]] = None
     poll_unvote: Optional[Dict[str, Any]] = None
     poll_close: Optional[Dict[str, Any]] = None
@@ -1029,6 +1031,8 @@ class OutboxEntry:
             payload["beacon"] = dict(self.beacon)
         if self.poll_options is not None:
             payload["poll_options"] = list(self.poll_options)
+        if self.poll_options is not None and self.poll_multiple:
+            payload["poll_multiple"] = True
         if self.poll_vote is not None:
             payload["poll_vote"] = dict(self.poll_vote)
         if self.poll_unvote is not None:
@@ -1184,6 +1188,13 @@ class OutboxEntry:
         poll_options = _clean_group_poll_options_or_none(
             raw.get("poll_options")
         )
+        # A multiple-choice flag without options is meaningless: a
+        # corrupt or stale entry drops it instead of the entry.
+        poll_multiple = (
+            True
+            if poll_options is not None and raw.get("poll_multiple") is True
+            else None
+        )
         try:
             poll_vote = clean_group_poll_vote(raw.get("poll_vote"))
         except ProtocolError:
@@ -1266,6 +1277,7 @@ class OutboxEntry:
             contact=contact,
             beacon=beacon,
             poll_options=poll_options,
+            poll_multiple=poll_multiple,
             poll_vote=poll_vote,
             poll_unvote=poll_unvote,
             poll_close=poll_close,
@@ -2103,6 +2115,7 @@ class Mailbox:
         sent_at: Optional[float] = None,
         edited_at: Optional[float] = None,
         poll_options: Optional[List[str]] = None,
+        poll_multiple: Optional[bool] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
         poll_unvote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
@@ -2136,7 +2149,8 @@ class Mailbox:
         ``poll_options`` / ``poll_vote`` / ``poll_unvote`` / ``poll_close``
         mark this entry as one of a group or DM poll: a retry re-sends
         the same poll payload instead of plain chat.  At most one may
-        be set.
+        be set.  ``poll_multiple`` marks a poll multiple-choice; it
+        only rides with ``poll_options``.
 
         ``edit`` marks this entry as a queued edit (see
         ``OutboxEntry.edit``): a retry re-sends the same pre-signed
@@ -2228,6 +2242,11 @@ class Mailbox:
                 raise MailboxError(
                     "poll options must be a list of short strings"
                 )
+        if poll_multiple and poll_options is None:
+            raise MailboxError(
+                "poll_multiple needs poll_options: only a poll can be "
+                "multiple-choice"
+            )
         clean_vote: Optional[Dict[str, Any]] = None
         if poll_vote is not None:
             try:
@@ -2417,6 +2436,7 @@ class Mailbox:
                 contact=cleaned_contact,
                 beacon=cleaned_beacon,
                 poll_options=clean_options,
+                poll_multiple=True if poll_multiple else None,
                 poll_vote=clean_vote,
                 poll_unvote=clean_unvote,
                 poll_close=clean_close,
@@ -4454,6 +4474,7 @@ def seal_message(
     reaction: Optional[Dict[str, Any]] = None,
     retract: Optional[Dict[str, Any]] = None,
     poll_options: Optional[List[str]] = None,
+    poll_multiple: Optional[bool] = None,
     poll_vote: Optional[Dict[str, Any]] = None,
     poll_unvote: Optional[Dict[str, Any]] = None,
     poll_close: Optional[Dict[str, Any]] = None,
@@ -4487,7 +4508,8 @@ def seal_message(
     a close; they travel inside the same signed envelope, so a relayed
     vote still counts exactly like a direct one — without them a
     member's queued vote to an announcements-only group arrives as a
-    plain post and the recipient drops it.
+    plain post and the recipient drops it.  ``poll_multiple`` marks a
+    poll multiple-choice; it only rides with ``poll_options``.
     ``reaction`` (``{\"token\", \"reaction_id\"}``) marks the envelope
     as a reaction leg of the message named by ``message_id``: the
     token, the signed reaction id and the signed send time (``sent_at``)
@@ -4763,6 +4785,8 @@ def seal_message(
         cleaned_options = cleaned_vote = cleaned_unvote = cleaned_close = None
     if cleaned_options is not None:
         inner["poll_options"] = cleaned_options
+    if cleaned_options is not None and poll_multiple:
+        inner["poll_multiple"] = True
     if cleaned_vote is not None:
         inner["poll_vote"] = cleaned_vote
     if cleaned_unvote is not None:
@@ -5026,6 +5050,8 @@ def _validated_sealed_message(payload: Dict[str, Any]) -> Dict[str, Any]:
         sealed_options = sealed_vote = sealed_unvote = sealed_close = None
     if sealed_options is not None:
         result["poll_options"] = sealed_options
+    if sealed_options is not None and payload.get("poll_multiple") is True:
+        result["poll_multiple"] = True
     if sealed_vote is not None:
         result["poll_vote"] = sealed_vote
     if sealed_unvote is not None:

@@ -3131,6 +3131,41 @@ def test_append_group_message_keeps_poll_fields(tmp_path):
     ] == ["Saturday", "Sunday"]
 
 
+def test_append_group_message_keeps_poll_multiple(tmp_path):
+    inbox = Inbox(tmp_path / "inbox.json")
+    inbox.append_group_message(
+        _group_copy(
+            poll_options=["Saturday", "Sunday"],
+            poll_multiple=True,
+        ),
+        group="cd" * 16,
+        author="aa" * 16,
+        sent_at=100.0,
+        members={"ab" * 16, "aa" * 16},
+    )
+    stored = inbox.list_messages(direction=None)
+    assert len(stored) == 1
+    assert stored[0]["poll_multiple"] is True
+    # A reload keeps it: the tally derives from stored history.
+    assert Inbox(tmp_path / "inbox.json").list_messages(direction=None)[0][
+        "poll_multiple"
+    ] is True
+
+
+def test_append_group_message_drops_poll_multiple_without_options(tmp_path):
+    inbox = Inbox(tmp_path / "inbox.json")
+    inbox.append_group_message(
+        _group_copy(poll_multiple=True),
+        group="cd" * 16,
+        author="aa" * 16,
+        sent_at=100.0,
+        members={"ab" * 16, "aa" * 16},
+    )
+    stored = inbox.list_messages(direction=None)
+    assert len(stored) == 1
+    assert "poll_multiple" not in stored[0]
+
+
 def test_append_group_message_drops_malformed_poll_fields(tmp_path):
     inbox = Inbox(tmp_path / "inbox.json")
     inbox.append_group_message(

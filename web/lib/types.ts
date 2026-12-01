@@ -291,8 +291,17 @@ export interface GroupPollTally {
   counts: number[];
   total: number;
   closed: boolean;
-  voters: { author: string; name: string; option: number; voted_at: number }[];
-  my_vote: number | null;
+  /** True when voters may pick several options (absent on older payloads). */
+  multiple?: boolean;
+  voters: {
+    author: string;
+    name: string;
+    option: number;
+    options: number[];
+    voted_at: number;
+  }[];
+  /** This node's standing vote: one option, or the list of them on a multiple-choice poll. */
+  my_vote: number | number[] | null;
 }
 
 // ------------------------------------------------------------- messages --
@@ -412,6 +421,8 @@ export interface ChatMessage {
   beacon?: LiveBeacon;
   /** Group or DM poll question carried on the message itself. */
   poll_options?: string[];
+  /** True when the poll lets voters pick several options. */
+  poll_multiple?: boolean;
   poll_vote?: GroupPollVote;
   poll_unvote?: GroupPollClose;
   poll_close?: GroupPollClose;

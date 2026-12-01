@@ -10470,7 +10470,15 @@ def test_parser_group_poll_vote_close_poll():
     args = parser.parse_args(["group", "vote", "weekend", "pppp", "2"])
     assert args.func is cli.cmd_group_vote
     assert args.poll == "pppp"
-    assert args.option == "2"
+    assert args.option == ["2"]
+    # Several options parse as a list for a multiple-choice vote.
+    args = parser.parse_args(["group", "vote", "weekend", "pppp", "1", "2"])
+    assert args.option == ["1", "2"]
+    args = parser.parse_args(
+        ["group", "poll", "--multiple", "weekend", "which days?", "Sat", "Sun"]
+    )
+    assert args.func is cli.cmd_group_poll
+    assert args.multiple is True
     args = parser.parse_args(["group", "unvote", "weekend", "pppp"])
     assert args.func is cli.cmd_group_unvote
     assert args.poll == "pppp"
@@ -10579,11 +10587,13 @@ def test_group_poll_close_after_registers_close(tmp_path, capsys, monkeypatch):
         text,
         *,
         poll_options=None,
+        poll_multiple=None,
         poll_vote=None,
         poll_close=None,
         send_after=None,
     ):
         assert poll_options == ["Saturday", "Sunday"]
+        assert poll_multiple is None
         assert poll_vote is None and poll_close is None
         assert send_after is None
         return {

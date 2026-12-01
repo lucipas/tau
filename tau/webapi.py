@@ -41,7 +41,7 @@ script) can read what arrives from the mesh and send messages back:
     POST /api/groups/invite mint an invite link ``{"group": "...", "mode": "open"|"closed"}`` (mode optional; defaults to the stored mode, or "open")
     POST /api/groups/invite/revoke invalidate every invite minted for a group ``{"group": "..."}``
     POST /api/groups/join join a group with an invite link ``{"link": "tau://invite/..."}``
-    POST /api/groups/vote vote on a group poll ``{"group": "...", "poll": "<wire id>", "option": <1-based number or exact text>}``
+    POST /api/groups/vote vote on a group poll ``{"group": "...", "poll": "<wire id>", "option": <1-based number or exact text>}`` (a list of them on a multiple-choice poll)
     POST /api/groups/close-poll close a group poll you created ``{"group": "...", "poll": "<wire id>"}``
     POST /api/dm/vote vote on a DM poll ``{"to": "...", "poll": "<wire id>", "option": <1-based number or exact text>}``
     POST /api/dm/close-poll close a DM poll you created ``{"to": "...", "poll": "<wire id>"}``
@@ -72,6 +72,8 @@ script) can read what arrives from the mesh and send messages back:
                            (one outbound entry per member; ``"reply_to"``,
                            ``"expires_in"`` and ``"send_in"`` work for DM and group sends;
                            ``"poll_options"`` posts the text as a poll question;
+                           ``"poll_multiple": true`` makes that group poll
+                           multiple-choice;
                            ``"location": {"lat": .., "lon": .., "name": ..}`` pins a place —
                            a pin without text reads as the place name or the coordinates;
                            ``"contact": {"name": .., "destination_hash": ..}`` shares a peer's
@@ -1187,6 +1189,8 @@ def _clean_stored_message(entry: Any) -> Optional[Dict[str, Any]]:
         poll_options = poll_vote = poll_unvote = poll_close = None
     if poll_options is not None:
         message["poll_options"] = poll_options
+    if poll_options is not None and entry.get("poll_multiple") is True:
+        message["poll_multiple"] = True
     if poll_vote is not None:
         message["poll_vote"] = poll_vote
     if poll_unvote is not None:
@@ -2294,6 +2298,7 @@ class WebBridge:
             in_reply_to=record.get("in_reply_to"),
             file=record.get("file"),
             poll_options=record.get("poll_options"),
+            poll_multiple=record.get("poll_multiple"),
             poll_vote=record.get("poll_vote"),
             poll_unvote=record.get("poll_unvote"),
             poll_close=record.get("poll_close"),
@@ -6898,7 +6903,9 @@ class WebBridge:
         send_after: Optional[float] = None,
         reply_to: Optional[str] = None,
         poll_options: Optional[List[str]] = None,
+        poll_multiple: Optional[bool] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
+        poll_unvote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
         location: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
@@ -6925,10 +6932,12 @@ class WebBridge:
         the Tan poll rules — 2-8 distinct, short, normalised
         choices).  The outbound feed entries carry the options too,
         so the console renders the poll as soon as it is sent.
-        ``poll_vote`` and ``poll_close`` are the same fan-out for a
-        vote and a close (used by :meth:`send_group_poll_vote` and
-        :meth:`close_group_poll`); at most one of the three may be
-        set.
+        ``poll_multiple`` marks that poll multiple-choice.
+        ``poll_vote``, ``poll_unvote`` and ``poll_close`` are the same
+        fan-out for a vote, a withdrawal and a close (used by
+        :meth:`send_group_poll_vote`, :meth:`send_group_poll_unvote`
+        and :meth:`close_group_poll`); at most one of the four may
+        be set.
 
         ``location`` pins a place on every leg (``{"lat": ..,
         "lon": .., "name": ..}``); a pin sent without its own text
@@ -7051,13 +7060,18 @@ class WebBridge:
                 cleaned_options = clean_poll_options(list(poll_options))
             except PostError as exc:
                 raise ValueError(str(exc)) from exc
+        if poll_multiple and poll_options is None:
+            raise ValueError(
+                "poll_multiple needs poll_options: only a poll can be "
+                "multiple-choice"
+            )
         if sum(
             field is not None
-            for field in (poll_options, poll_vote, poll_close)
+            for field in (poll_options, poll_vote, poll_unvote, poll_close)
         ) > 1:
             raise ValueError(
                 "a group message can carry only one of poll_options, "
-                "poll_vote, poll_close"
+                "poll_vote, poll_unvote, poll_close"
             )
         response = self.node.send_group_message(
             group_record,
@@ -7067,7 +7081,9 @@ class WebBridge:
             send_after=send_after,
             in_reply_to=in_reply_to,
             poll_options=cleaned_options,
+            poll_multiple=poll_multiple,
             poll_vote=poll_vote,
+            poll_unvote=poll_unvote,
             poll_close=poll_close,
             location=cleaned_location,
             contact=cleaned_contact,
@@ -7123,7 +7139,9 @@ class WebBridge:
                     in_reply_to=in_reply_to,
                     wire_id=wire_id,
                     poll_options=cleaned_options,
+                    poll_multiple=poll_multiple,
                     poll_vote=poll_vote,
+                    poll_unvote=poll_unvote,
                     poll_close=poll_close,
                     location=cleaned_location,
                     contact=cleaned_contact,
@@ -7543,10 +7561,12 @@ class WebBridge:
 
         ``poll_ref`` is a wire id or unique prefix of the poll;
         ``option`` is a 1-based option number or the exact option
-        text.  The vote fans out like any group message, so an
-        offline member still gets it from the outbox; the tally
-        refreshes on the next snapshot read.  A closed poll refuses
-        the vote, like the CLI does.
+        text — or a list of them on a multiple-choice poll, where
+        the set replaces the voter's standing vote (an empty list
+        withdraws it).  The vote fans
+        out like any group message, so an offline member still gets
+        it from the outbox; the tally refreshes on the next snapshot
+        read.  A closed poll refuses the vote, like the CLI does.
         """
         if not isinstance(group, str) or not group.strip():
             raise ValueError("target group is required")
@@ -7572,30 +7592,99 @@ class WebBridge:
         )
         if tally["closed"]:
             raise ValueError("this poll is closed")
+        if isinstance(option, list) and not option:
+            # An empty set is a withdrawal: the console sends it when
+            # the voter toggles off their last option on a
+            # multiple-choice poll.
+            return self.send_group_poll_unvote(group, poll_ref)
         options = tally["options"]
-        choice = str(option).strip() if option is not None else ""
-        index: Optional[int] = None
-        if choice.isdigit():
-            index = int(choice) - 1
-        else:
-            for position, text in enumerate(options):
-                if text == choice:
-                    index = position
-                    break
-        if index is None or not 0 <= index < len(options):
+        multiple = bool(tally.get("multiple"))
+        choices = option if isinstance(option, list) else [option]
+        indices: List[int] = []
+        for raw_choice in choices:
+            choice = str(raw_choice).strip() if raw_choice is not None else ""
+            index: Optional[int] = None
+            if choice.isdigit():
+                index = int(choice) - 1
+            else:
+                for position, text in enumerate(options):
+                    if text == choice:
+                        index = position
+                        break
+            if index is None or not 0 <= index < len(options):
+                raise ValueError(
+                    "option must be a number 1-"
+                    f"{len(options)} or one of: {', '.join(options)}"
+                )
+            if index not in indices:
+                indices.append(index)
+        if not multiple and len(indices) > 1:
             raise ValueError(
-                "option must be a number 1-"
-                f"{len(options)} or one of: {', '.join(options)}"
+                "this poll takes one option — it was not posted "
+                "multiple-choice"
             )
+        indices.sort()
+        identity = poll_identity(poll, own_hash)
+        if identity is None:
+            raise ValueError("this poll has no usable identity")
+        vote: Dict[str, Any] = {
+            "target": {"author": identity[0], "sent_at": identity[1]},
+            "option": indices[0],
+        }
+        if multiple:
+            vote["options"] = indices
+        return self.send_group_message(
+            group_record["id"],
+            "voted: " + ", ".join(options[index] for index in indices),
+            poll_vote=vote,
+        )
+
+    def send_group_poll_unvote(
+        self, group: str, poll_ref: Any
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Withdraw this node's vote on a group poll from the console.
+
+        The console sends an empty vote set when the voter toggles
+        off their last option on a multiple-choice poll; that lands
+        here through :meth:`send_group_poll_vote`.  A closed poll
+        refuses the withdrawal, like the CLI does.
+        """
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError("target group is required")
+        self.node.groups.list_groups()
+        group_record = self.node.groups.find(group.strip())
+        # A poll posted before a rename lives under a predecessor id:
+        # resolve it and tally it across the group's verified lineage,
+        # or a past vote can never be withdrawn.
+        group_ids = self.node.groups.lineage(group_record["id"])
+        poll = self._resolve_group_poll_record(group_ids, poll_ref)
+        inbox = getattr(self.node, "inbox", None)
+        history = (
+            inbox.list_messages(limit=None, group=group_ids, direction=None)
+            if inbox is not None
+            else []
+        )
+        own_hash = getattr(self.node, "destination_hexhash", None)
+        # The tally spans the lineage too: a withdrawal recorded
+        # under the successor id still counts toward a poll posted
+        # under a predecessor id, or a post-rename unvote never
+        # clears my_vote.
+        tally = group_poll_tally(
+            history, poll, own_hash=own_hash, conversation_ids=group_ids
+        )
+        if tally["closed"]:
+            raise ValueError("this poll is closed")
+        if tally["my_vote"] is None:
+            raise ValueError("you have no vote on this poll to withdraw")
         identity = poll_identity(poll, own_hash)
         if identity is None:
             raise ValueError("this poll has no usable identity")
         return self.send_group_message(
             group_record["id"],
-            f"voted: {options[index]}",
-            poll_vote={
-                "target": {"author": identity[0], "sent_at": identity[1]},
-                "option": index,
+            "withdrew vote",
+            poll_unvote={
+                "author": identity[0],
+                "sent_at": identity[1],
             },
         )
 
@@ -14220,6 +14309,7 @@ class WebBridge:
         in_reply_to: Optional[Dict[str, Any]] = None,
         file: Optional[Dict[str, Any]] = None,
         poll_options: Optional[List[str]] = None,
+        poll_multiple: Optional[bool] = None,
         poll_vote: Optional[Dict[str, Any]] = None,
         poll_unvote: Optional[Dict[str, Any]] = None,
         poll_close: Optional[Dict[str, Any]] = None,
@@ -14303,6 +14393,8 @@ class WebBridge:
             # the votes without another inbox lookup per entry.
             if poll_options is not None:
                 message["poll_options"] = list(poll_options)
+            if poll_options is not None and poll_multiple:
+                message["poll_multiple"] = True
             if poll_vote is not None:
                 message["poll_vote"] = dict(poll_vote)
             if poll_unvote is not None:
@@ -19291,6 +19383,14 @@ class _WebHandler(BaseHTTPRequestHandler):
                     400,
                 )
                 return
+        poll_multiple = body.get("poll_multiple")
+        if poll_multiple is not None and not isinstance(poll_multiple, bool):
+            self._send_json(
+                {"error": {"message": "field 'poll_multiple' must be a boolean"}},
+                head_only,
+                400,
+            )
+            return
         try:
             messages, response = self.bridge.send_group_message(
                 group.strip(),
@@ -19300,6 +19400,7 @@ class _WebHandler(BaseHTTPRequestHandler):
                 send_after=send_after,
                 reply_to=reply_to,
                 poll_options=body.get("poll_options"),
+                poll_multiple=poll_multiple,
                 location=body.get("location"),
                 contact=body.get("contact"),
             )
