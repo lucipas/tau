@@ -228,13 +228,24 @@ export function useTau(): UseTauResult {
     }
   }, []);
 
+  // Monotonic generation: a refresh only applies its snapshot while no
+  // newer refresh has started, so two refreshes resolving out of order
+  // can never leave the older snapshot on screen (e.g. two post-vote
+  // refreshes where the second vote's refresh lands first).
+  const refreshGeneration = useRef(0);
+
   const refresh = useCallback(async (): Promise<Snapshot | null> => {
+    const generation = ++refreshGeneration.current;
     // A groups event that lands while this fetch is in flight carries
     // newer ignore flags than the snapshot being fetched: the fetched
     // list must not overwrite them (#784).
     const groupsSeqAtStart = groupsSeq.current;
     try {
       const snap = await getStatus();
+      // A newer refresh has started since this one: its response is
+      // fresher (or will be), so this stale snapshot must not overwrite
+      // the one a newer refresh already applied.
+      if (refreshGeneration.current !== generation) return null;
       let next = snap;
       if (groupsSeq.current !== groupsSeqAtStart) {
         // Keep the live flags (and any groups the live list learned
@@ -254,6 +265,9 @@ export function useTau(): UseTauResult {
       setError(null);
       return next;
     } catch (err) {
+      // A stale refresh's failure must not overwrite the error state a
+      // newer refresh set, either.
+      if (refreshGeneration.current !== generation) return null;
       setError(err instanceof Error ? err.message : String(err));
       return null;
     }

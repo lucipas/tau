@@ -259,6 +259,61 @@ describe("useTau live socket", () => {
     expect(result.current.groups[0].ignored).toBe(true);
   });
 
+  it("a stale refresh resolving after a newer one never overwrites it", async () => {
+    // One deferred response per GET /api/status, in call order.
+    const statusCalls: Array<{ resolve: (value: Response) => void }> = [];
+    const snapResponse = (text: string) =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify(makeSnapshot({ messages: [makeMessage({ id: 1, text })] })),
+      }) as Response;
+    fetchImpl = () => {
+      let resolve!: (value: Response) => void;
+      const promise = new Promise<Response>((r) => {
+        resolve = r;
+      });
+      statusCalls.push({ resolve });
+      return promise;
+    };
+    const { result } = renderHook(() => useTau());
+    const ws = FakeWebSocket.instances[0];
+    await act(async () => {
+      ws.open();
+    });
+    // The mount refresh lands first, so the thread is on screen.
+    await waitFor(() => expect(statusCalls).toHaveLength(1));
+    await act(async () => {
+      statusCalls[0].resolve(snapResponse("one"));
+    });
+    await waitFor(() => expect(result.current.messages[0]?.text).toBe("one"));
+
+    // Two refreshes start in order — the post-vote refreshes of two
+    // serialized votes — then resolve in reverse order.
+    let refreshA: Promise<Snapshot | null>;
+    let refreshB: Promise<Snapshot | null>;
+    act(() => {
+      refreshA = result.current.refresh();
+    });
+    act(() => {
+      refreshB = result.current.refresh();
+    });
+    await waitFor(() => expect(statusCalls).toHaveLength(3));
+    await act(async () => {
+      statusCalls[2].resolve(snapResponse("two"));
+      await refreshB;
+    });
+    expect(result.current.messages[0]?.text).toBe("two");
+    // The older refresh now resolves with the pre-vote snapshot: it
+    // must not overwrite the newer one, and it reports null.
+    await act(async () => {
+      statusCalls[1].resolve(snapResponse("one"));
+      expect(await refreshA).toBeNull();
+    });
+    expect(result.current.messages[0]?.text).toBe("two");
+  });
+
   it("falls back to REST when WebSocket is unavailable", async () => {
     vi.unstubAllGlobals();
     vi.stubGlobal(
