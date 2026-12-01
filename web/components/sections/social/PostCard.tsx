@@ -9,7 +9,7 @@
 import { useRef, useState } from "react";
 import Avatar from "@/components/chrome/Avatar";
 import { formatCountdown, formatRelative, shortHash } from "@/lib/format";
-import { TAN_MAX_IMAGE_BYTES, readFileAsDataUrl, tanMediaUrl } from "@/lib/api";
+import { TAN_MAX_IMAGE_ALT_CHARS, TAN_MAX_IMAGE_BYTES, readFileAsDataUrl, tanMediaUrl } from "@/lib/api";
 import type { TanPost } from "@/lib/types";
 import type { UseTanFeedResult } from "@/lib/use-tan";
 import RichText from "./RichText";
@@ -141,6 +141,7 @@ export default function PostCard({
   const [quoteText, setQuoteText] = useState("");
   const [quoteSendIn, setQuoteSendIn] = useState<number | undefined>(undefined);
   const [quoteFile, setQuoteFile] = useState<File | null>(null);
+  const [quoteAlt, setQuoteAlt] = useState("");
   const quoteFileRef = useRef<HTMLInputElement>(null);
   const [scheduleRepostOpen, setScheduleRepostOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -307,7 +308,7 @@ export default function PostCard({
           {shown.image?.sha256 && (
             <img
               src={tanMediaUrl(shown.image.sha256)}
-              alt="Image attached to post"
+              alt={shown.image.alt ?? "Image attached to post"}
               className="mt-2 max-h-80 w-full rounded-xl border border-zinc-800 object-cover"
               loading="lazy"
             />
@@ -650,6 +651,7 @@ export default function PostCard({
                       aria-label="Remove attached image"
                       onClick={() => {
                         setQuoteFile(null);
+                        setQuoteAlt("");
                         // Clear the input too, or picking the same file
                         // again fires no change event and the image
                         // stays dropped — the same reset TanComposer
@@ -704,14 +706,18 @@ export default function PostCard({
                           shown.hash,
                           quoteText.trim(),
                           quoteSendIn,
-                          { image },
+                          { image, imageAlt: quoteAlt.trim() || undefined },
                         );
                       } else {
-                        await actions.quote(shown.hash, quoteText.trim(), { image });
+                        await actions.quote(shown.hash, quoteText.trim(), {
+                          image,
+                          imageAlt: quoteAlt.trim() || undefined,
+                        });
                       }
                       setQuoteText("");
                       setQuoteSendIn(undefined);
                       setQuoteFile(null);
+                      setQuoteAlt("");
                       setQuoteOpen(false);
                     })
                   }
@@ -725,12 +731,29 @@ export default function PostCard({
                     setQuoteOpen(false);
                     setQuoteSendIn(undefined);
                     setQuoteFile(null);
+                    setQuoteAlt("");
                   }}
                   className="rounded-full border border-zinc-700 px-3 py-1 text-xs text-zinc-300"
                 >
                   Cancel
                 </button>
               </div>
+              {quoteFile && (
+                <label className="block">
+                  <span className="text-xs font-semibold text-zinc-400">
+                    Describe this image
+                  </span>
+                  <input
+                    value={quoteAlt}
+                    onChange={(e) => setQuoteAlt(e.target.value)}
+                    placeholder="Alt text for readers who can't see the image…"
+                    aria-label="Describe this image"
+                    maxLength={TAN_MAX_IMAGE_ALT_CHARS}
+                    disabled={busy}
+                    className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-cyan-500"
+                  />
+                </label>
+              )}
             </div>
           )}
 

@@ -16141,6 +16141,69 @@ def test_tan_post_via_api_accepts_image(tmp_path):
         bridge.stop()
 
 
+def test_tan_post_via_api_accepts_image_alt(tmp_path):
+    import base64
+    import hashlib
+
+    import RNS
+
+    from tau.config import TauConfig
+    from tau.tangents.tan import TanApp
+
+    node = FakeNode()
+    node.config = TauConfig.resolve(data_dir=tmp_path, name="tester")
+    identity = RNS.Identity()
+    node.app = TanApp(node.config, identity, name="tester", gossip=False)
+    bridge = WebBridge(node, host="127.0.0.1", port=0)
+    bridge.start()
+    try:
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        status, _, payload = _json(
+            bridge,
+            "/api/tan/posts",
+            method="POST",
+            body={
+                "text": "with a picture",
+                "image": data_url,
+                "image_alt": "A tabby cat asleep on a keyboard",
+            },
+        )
+        assert status == 200
+        assert payload["post"]["image"] == {
+            "sha256": hashlib.sha256(png).hexdigest(),
+            "size": len(png),
+            "mime": "image/png",
+            "name": "image.png",
+            "alt": "A tabby cat asleep on a keyboard",
+        }
+
+        # The alt text is part of the stored post, so the feed renders
+        # it — and a non-string image_alt is a 400, not a crash.
+        status, _, payload = _json(bridge, "/api/tan/timeline?all=1")
+        assert payload["posts"][0]["image"]["alt"] == (
+            "A tabby cat asleep on a keyboard"
+        )
+        status, _, payload = _json(
+            bridge,
+            "/api/tan/posts",
+            method="POST",
+            body={"text": "x", "image": data_url, "image_alt": 42},
+        )
+        assert status == 400
+        assert "image_alt" in payload["error"]["message"]
+        status, _, payload = _json(
+            bridge,
+            "/api/tan/posts",
+            method="POST",
+            body={"text": "x", "image": data_url, "image_alt": "x" * 501},
+        )
+        assert status == 400
+        assert "alt text" in payload["error"]["message"]
+    finally:
+        bridge.stop()
+
+
 def test_tan_post_via_api_accepts_contact(tmp_path):
     import RNS
 

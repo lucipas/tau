@@ -786,6 +786,20 @@ it("schedules a Tan repost or quote with kind and target_post", async () => {
     });
   });
 
+  it("publishes a Tan post's image alt text when given", async () => {
+    nextJson = { ok: true, post: {} };
+    await publishTanPost("with a picture", {
+      image: { dataUrl: "data:image/png;base64,iVBORw==" },
+      imageAlt: "A tabby cat asleep on a keyboard",
+    });
+    expect(captured[0].url).toBe("/api/tan/posts");
+    expect(bodyOf(0)).toEqual({
+      text: "with a picture",
+      image: "data:image/png;base64,iVBORw==",
+      image_alt: "A tabby cat asleep on a keyboard",
+    });
+  });
+
   it("publishes a Tan post with a contact card when attached", async () => {
     nextJson = { ok: true, post: {} };
     await publishTanPost("talk to carol", {

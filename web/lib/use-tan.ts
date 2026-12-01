@@ -114,13 +114,13 @@ export interface UseTanFeedResult {
   like: (target: string) => Promise<void>;
   unlike: (target: string) => Promise<void>;
   repost: (target: string) => Promise<void>;
-  quote: (target: string, text: string, opts?: { image?: { dataUrl: string } }) => Promise<TanPost>;
+  quote: (target: string, text: string, opts?: { image?: { dataUrl: string }; imageAlt?: string }) => Promise<TanPost>;
   scheduleRepost: (target: string, sendIn: number) => Promise<void>;
   scheduleQuote: (
     target: string,
     text: string,
     sendIn: number,
-    opts?: { image?: { dataUrl: string } },
+    opts?: { image?: { dataUrl: string }; imageAlt?: string },
   ) => Promise<ScheduledTanPost>;
   vote: (target: string, option: number) => Promise<void>;
   unvote: (target: string) => Promise<void>;

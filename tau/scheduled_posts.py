@@ -147,7 +147,9 @@ def _clean_image(value: Any) -> Optional[Dict[str, Any]]:
     an immediate post, re-checked here so a hand-edited queue file
     cannot smuggle a bad descriptor into the publish pass.  The bytes
     themselves are never in the queue — only the descriptor; they live
-    pinned in the local media store from schedule time.  ``None`` means
+    pinned in the local media store from schedule time.  An optional
+    ``alt`` rides the descriptor the same way, so a scheduled image
+    keeps the description its author wrote.  ``None`` means
     no image (and is what old queue files without the field load as).
     """
     if value is None:
@@ -171,7 +173,7 @@ def _clean_image(value: Any) -> Optional[Dict[str, Any]]:
     # Lazy import: this module stays importable without Reticulum, which
     # ``tau.backup`` relies on — the same reason schedule_post imports
     # its Tan helpers lazily.
-    from .tangents.tan import IMAGE_MIME_TYPES, MAX_IMAGE_BYTES
+    from .tangents.tan import IMAGE_MIME_TYPES, MAX_IMAGE_BYTES, clean_image_alt
 
     if size < 1 or size > MAX_IMAGE_BYTES:
         raise ScheduledPostsError(
@@ -192,12 +194,19 @@ def _clean_image(value: Any) -> Optional[Dict[str, Any]]:
         raise ScheduledPostsError(
             "scheduled post image name must be a safe bare file name"
         )
-    return {
+    try:
+        alt = clean_image_alt(value.get("alt"))
+    except ValueError as exc:
+        raise ScheduledPostsError(str(exc)) from exc
+    cleaned = {
         "sha256": sha256.lower(),
         "size": size,
         "mime": mime,
         "name": name,
     }
+    if alt is not None:
+        cleaned["alt"] = alt
+    return cleaned
 
 
 def _clean_location(value: Any) -> Optional[Dict[str, Any]]:

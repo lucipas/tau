@@ -679,6 +679,8 @@ export interface TanImage {
   size?: number;
   mime?: string;
   name?: string;
+  /** Alt text describing the image, when the author wrote one. */
+  alt?: string;
   [key: string]: unknown;
 }
 
@@ -822,7 +824,7 @@ export interface ScheduledTanPost {
   /** Fixed poll choices; only present when kind is "poll". */
   options?: string[];
   /** Image attachment descriptor, when the queued post carries one. */
-  image?: { sha256: string; size: number; mime: string; name: string } | null;
+  image?: { sha256: string; size: number; mime: string; name: string; alt?: string } | null;
   /** Contact card, when the queued post carries one. */
   contact?: { name: string; destination_hash: string } | null;
   [key: string]: unknown;

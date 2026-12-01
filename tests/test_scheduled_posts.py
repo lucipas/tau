@@ -407,6 +407,32 @@ def test_schedule_post_with_image_round_trips(tmp_path):
     assert load_scheduled_posts(path).posts[0].to_dict()["image"] == _image()
 
 
+def test_schedule_post_with_image_alt_round_trips(tmp_path):
+    path = tmp_path / "scheduled-posts.json"
+    image = {**_image(), "alt": "A tabby cat asleep on a keyboard"}
+    post = schedule_post(
+        path, text="morning", publish_at=1000.0, now=900.0, image=image
+    )
+    assert post.image == image
+    assert load_scheduled_posts(path).posts[0].image == image
+    assert load_scheduled_posts(path).posts[0].to_dict()["image"] == image
+
+
+def test_schedule_post_rejects_bad_image_alt(tmp_path):
+    path = tmp_path / "scheduled-posts.json"
+    for bad in [{**_image(), "alt": 42}, {**_image(), "alt": "x" * 501}]:
+        with pytest.raises(ScheduledPostsError, match="alt text"):
+            schedule_post(
+                path, text="morning", publish_at=1000.0, now=900.0, image=bad
+            )
+    # A blank description is dropped, not stored.
+    post = schedule_post(
+        path, text="morning", publish_at=1000.0, now=900.0,
+        image={**_image(), "alt": "   "},
+    )
+    assert "alt" not in post.image
+
+
 def test_schedule_quote_with_image_round_trips(tmp_path):
     path = tmp_path / "scheduled-posts.json"
     quote = schedule_quote(

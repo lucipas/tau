@@ -217,15 +217,15 @@ script) can read what arrives from the mesh and send messages back:
     GET  /api/tan/likes    who liked a Tan post (?target=<post hash>)
     GET  /api/tan/reposts  who reposted a Tan post (?target=<post hash>)
     GET  /api/tan/quotes   standing quotes of a Tan post (?target=<post hash>)
-    POST /api/tan/posts    publish a Tan post (optional "image" base64 data URL or {sha256, name} descriptor — a descriptor only from a local client, optional "location" pin, optional "contact" card)
-    POST /api/tan/schedule schedule a Tan post, repost or quote — or a poll, with ``"poll_options"`` — for later (optional "image" base64 data URL or {sha256, name} descriptor — a descriptor only from a local client, optional "location" pin, optional "contact" card; a poll may carry a "close_after" deadline in seconds)
+    POST /api/tan/posts    publish a Tan post (optional "image" base64 data URL or {sha256, name} descriptor — a descriptor only from a local client, optional "image_alt" describing the image, optional "location" pin, optional "contact" card)
+    POST /api/tan/schedule schedule a Tan post, repost or quote — or a poll, with ``"poll_options"`` — for later (optional "image" base64 data URL or {sha256, name} descriptor — a descriptor only from a local client, optional "image_alt" describing the image, optional "location" pin, optional "contact" card; a poll may carry a "close_after" deadline in seconds)
     GET  /api/tan/scheduled queued Tan posts, reposts, quotes and polls, soonest first
     POST /api/tan/cancel-scheduled cancel a queued Tan post
     POST /api/tan/edit-scheduled edit a queued Tan post's text/time
     GET  /api/tan/drafts   saved Tan post drafts, newest first
-    POST /api/tan/drafts   save a Tan post draft (optional "image" base64 data URL or {sha256, name} descriptor, optional "location" pin, optional "contact" card)
+    POST /api/tan/drafts   save a Tan post draft (optional "image" base64 data URL or {sha256, name} descriptor, optional "image_alt" describing the image, optional "location" pin, optional "contact" card)
     POST /api/tan/drafts/delete discard a saved Tan post draft
-    POST /api/tan/quote    quote a post with your own comment (optional "image" base64 data URL)
+    POST /api/tan/quote    quote a post with your own comment (optional "image" base64 data URL, optional "image_alt" describing the image)
     POST /api/tan/like     like a post (signed reaction on your chain)
     POST /api/tan/unlike   remove your like from a post
     POST /api/tan/vote     vote on a Tan poll (signed vote entry on your chain)
@@ -4021,6 +4021,7 @@ class WebBridge:
         reply_to: Optional[str] = None,
         expires_in: Optional[float] = None,
         image: Optional[Any] = None,
+        image_alt: Optional[str] = None,
         location: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
         allow_descriptor: bool = True,
@@ -4057,6 +4058,7 @@ class WebBridge:
             image_attachment = image_attachment_from_upload(
                 image, Path(self._tan_db_path()).parent,
                 allow_descriptor=allow_descriptor,
+                alt=image_alt,
             )
         cleaned_location = (
             clean_location(location) if location is not None else None
@@ -4100,6 +4102,7 @@ class WebBridge:
         target_post: Optional[str] = None,
         poll_options: Optional[List[str]] = None,
         image: Optional[Any] = None,
+        image_alt: Optional[str] = None,
         location: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
         allow_descriptor: bool = True,
@@ -4230,6 +4233,7 @@ class WebBridge:
             image_attachment = image_attachment_from_upload(
                 image, Path(self._tan_db_path()).parent,
                 allow_descriptor=allow_descriptor,
+                alt=image_alt,
             )
         config = self.node.config
         if kind == "repost":
@@ -4388,6 +4392,7 @@ class WebBridge:
         reply_to: Optional[str] = None,
         expires_in: Optional[float] = None,
         image: Optional[Any] = None,
+        image_alt: Optional[str] = None,
         location: Optional[Dict[str, Any]] = None,
         contact: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -4445,7 +4450,8 @@ class WebBridge:
                 from .tangents.tan import image_attachment_from_upload
 
                 image_attachment = image_attachment_from_upload(
-                    image, Path(self._tan_db_path()).parent
+                    image, Path(self._tan_db_path()).parent,
+                    alt=image_alt,
                 )
             return save_draft(
                 conn,
@@ -4598,6 +4604,7 @@ class WebBridge:
         text: str,
         *,
         image: Optional[str] = None,
+        image_alt: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Quote a Tan post with *text* as the comment, from the console.
 
@@ -4634,7 +4641,7 @@ class WebBridge:
             from .tangents.tan import image_attachment_from_data_url
 
             image_attachment = image_attachment_from_data_url(
-                image, Path(self._tan_db_path()).parent
+                image, Path(self._tan_db_path()).parent, alt=image_alt
             )
         return app.quote(post_hash, text, publish=True, image=image_attachment)
 
@@ -17121,6 +17128,18 @@ class _WebHandler(BaseHTTPRequestHandler):
                         400,
                     )
                     return
+                image_alt = body.get("image_alt")
+                if image_alt is not None and not isinstance(image_alt, str):
+                    self._send_json(
+                        {
+                            "error": {
+                                "message": "field 'image_alt' must be a string"
+                            }
+                        },
+                        head_only,
+                        400,
+                    )
+                    return
                 location = body.get("location")
                 if location is not None:
                     if not isinstance(location, dict) or (
@@ -17173,6 +17192,7 @@ class _WebHandler(BaseHTTPRequestHandler):
                             float(expires_in) if expires_in is not None else None
                         ),
                         image=image,
+                        image_alt=image_alt,
                         location=location,
                         contact=contact,
                         # A descriptor names bytes the caller may
@@ -17420,6 +17440,18 @@ class _WebHandler(BaseHTTPRequestHandler):
                         400,
                     )
                     return
+                image_alt = body.get("image_alt")
+                if image_alt is not None and not isinstance(image_alt, str):
+                    self._send_json(
+                        {
+                            "error": {
+                                "message": "field 'image_alt' must be a string"
+                            }
+                        },
+                        head_only,
+                        400,
+                    )
+                    return
                 location = body.get("location")
                 if location is not None and not isinstance(location, dict):
                     self._send_json(
@@ -17475,6 +17507,7 @@ class _WebHandler(BaseHTTPRequestHandler):
                         target_post=target_post,
                         poll_options=poll_options,
                         image=image,
+                        image_alt=image_alt,
                         location=location,
                         contact=contact,
                         # Same bar as publishing: only a local
@@ -17622,6 +17655,18 @@ class _WebHandler(BaseHTTPRequestHandler):
                         400,
                     )
                     return
+                image_alt = body.get("image_alt")
+                if image_alt is not None and not isinstance(image_alt, str):
+                    self._send_json(
+                        {
+                            "error": {
+                                "message": "field 'image_alt' must be a string"
+                            }
+                        },
+                        head_only,
+                        400,
+                    )
+                    return
                 location = body.get("location")
                 if location is not None:
                     if not isinstance(location, dict) or (
@@ -17674,6 +17719,7 @@ class _WebHandler(BaseHTTPRequestHandler):
                             float(expires_in) if expires_in is not None else None
                         ),
                         image=image,
+                        image_alt=image_alt,
                         location=location,
                         contact=contact,
                     )
@@ -17733,8 +17779,22 @@ class _WebHandler(BaseHTTPRequestHandler):
                         400,
                     )
                     return
+                image_alt = body.get("image_alt")
+                if image_alt is not None and not isinstance(image_alt, str):
+                    self._send_json(
+                        {
+                            "error": {
+                                "message": "field 'image_alt' must be a string"
+                            }
+                        },
+                        head_only,
+                        400,
+                    )
+                    return
                 try:
-                    quote = self.bridge.tan_quote(target.strip(), text, image=image)
+                    quote = self.bridge.tan_quote(
+                        target.strip(), text, image=image, image_alt=image_alt
+                    )
                 except WebBridgeError as exc:
                     self._send_json({"error": {"message": str(exc)}}, head_only, 503)
                     return

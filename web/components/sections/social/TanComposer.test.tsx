@@ -60,6 +60,59 @@ describe("TanComposer image attach", () => {
     expect(onPosted).toHaveBeenCalled();
   });
 
+  it("sends alt text with the image, and only when one is written", async () => {
+    const composer = makeComposer();
+    render(<TanComposer composer={composer} />);
+    pickImage();
+    const alt = screen.getByLabelText(
+      "Describe this image",
+    ) as HTMLInputElement;
+    fireEvent.change(alt, {
+      target: { value: "A tabby cat asleep on a keyboard" },
+    });
+    typePost("with a picture");
+    submit();
+    await waitFor(() =>
+      expect(composer.publish).toHaveBeenCalledWith(
+        "with a picture",
+        expect.objectContaining({
+          image: { dataUrl: "data:image/png;base64,aGVsbG8=" },
+          imageAlt: "A tabby cat asleep on a keyboard",
+        }),
+      ),
+    );
+  });
+
+  it("prefills a loaded draft's image alt text", async () => {
+    const composer = makeComposer();
+    render(
+      <TanComposer
+        composer={composer}
+        initialImage={{
+          dataUrl: "data:image/png;base64,aGVsbG8=",
+          name: "pic.png",
+          size: 5,
+          alt: "A tabby cat asleep on a keyboard",
+        }}
+      />,
+    );
+    expect(screen.getByText(/Attached:/)).toBeTruthy();
+    const alt = screen.getByLabelText(
+      "Describe this image",
+    ) as HTMLInputElement;
+    expect(alt.value).toBe("A tabby cat asleep on a keyboard");
+    typePost("finishing the draft");
+    submit();
+    await waitFor(() =>
+      expect(composer.publish).toHaveBeenCalledWith(
+        "finishing the draft",
+        expect.objectContaining({
+          imageAlt: "A tabby cat asleep on a keyboard",
+        }),
+      ),
+    );
+  });
+
   it("posts text-only once the attached file is removed", async () => {
     const composer = makeComposer();
     render(<TanComposer composer={composer} />);

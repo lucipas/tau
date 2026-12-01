@@ -1244,6 +1244,9 @@ export interface PublishTanOptions {
    *  bytes already pinned in the node's media store, re-attached
    *  server-side by digest. */
   image?: { dataUrl?: string; sha256?: string; name?: string };
+  /** Alt text describing the attached image, for readers who cannot
+   *  see it (plain text, at most TAN_MAX_IMAGE_ALT_CHARS). */
+  imageAlt?: string;
   /** Place to attach (top-level posts only). */
   location?: LocationPin;
   /** Contact card to attach (top-level posts only). */
@@ -1271,6 +1274,7 @@ export async function publishTanPost(
     reply_to: opts.replyTo,
     expires_in: opts.expiresIn,
     image: tanImagePayload(opts.image),
+    image_alt: opts.imageAlt,
     location: opts.location,
     contact: opts.contact,
   });
@@ -1278,6 +1282,9 @@ export async function publishTanPost(
 
 /** Largest image a Tan post may carry, in bytes (mirrors MAX_IMAGE_BYTES). */
 export const TAN_MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+
+/** Longest an image's alt text may be, in characters (mirrors MAX_IMAGE_ALT_CHARS). */
+export const TAN_MAX_IMAGE_ALT_CHARS = 500;
 
 /** Read a picked file as a base64 data URL for upload. */
 export function readFileAsDataUrl(file: File): Promise<string> {
@@ -1300,6 +1307,7 @@ export async function scheduleTanPost(
     send_in: sendIn,
     expires_in: opts.expiresIn ?? 0,
     image: tanImagePayload(opts.image),
+    image_alt: opts.imageAlt,
     location: opts.location,
     contact: opts.contact,
   });
@@ -1336,7 +1344,7 @@ export async function scheduleTanQuote(
   target: string,
   text: string,
   sendIn: number,
-  opts: { image?: { dataUrl: string } } = {},
+  opts: { image?: { dataUrl: string }; imageAlt?: string } = {},
 ): Promise<ScheduledTanPost> {
   return post("/api/tan/schedule", {
     kind: "quote",
@@ -1344,6 +1352,7 @@ export async function scheduleTanQuote(
     text,
     send_in: sendIn,
     image: opts.image?.dataUrl,
+    image_alt: opts.imageAlt,
   });
 }
 
@@ -1382,6 +1391,7 @@ export async function saveTanDraft(
     reply_to: opts.replyTo,
     expires_in: opts.expiresIn,
     image: tanImagePayload(opts.image),
+    image_alt: opts.imageAlt,
     location: opts.location,
     contact: opts.contact,
   });
@@ -1396,9 +1406,9 @@ export async function deleteTanDraft(id: number): Promise<unknown> {
 export async function quoteTanPost(
   target: string,
   text: string,
-  opts: { image?: { dataUrl: string } } = {},
+  opts: { image?: { dataUrl: string }; imageAlt?: string } = {},
 ): Promise<TanPost> {
-  return post("/api/tan/quote", { target, text, image: opts.image?.dataUrl });
+  return post("/api/tan/quote", { target, text, image: opts.image?.dataUrl, image_alt: opts.imageAlt });
 }
 
 export async function likeTanPost(target: string): Promise<unknown> {
