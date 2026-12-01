@@ -3150,7 +3150,11 @@ def channel_unread_counts(
         "AND ((c.last_read_at IS NULL AND msg.received_at > m.joined_at) "
         "OR (c.last_read_at IS NOT NULL "
         "AND (msg.created_at > c.last_read_at "
-        "OR (msg.created_at = c.last_read_at AND msg.hash > c.last_read_hash))))"
+        "OR (msg.created_at = c.last_read_at AND msg.hash > c.last_read_hash))) "
+        # Poll votes, unvotes and closes are not chat; the listing hides
+        # them, so they must not light a badge with no visible post.
+        "AND msg.poll_vote IS NULL AND msg.poll_unvote IS NULL "
+        "AND msg.poll_close IS NULL"
         f"{author_clause} "
         "GROUP BY m.channel",
         params,

@@ -2354,6 +2354,29 @@ def test_unread_counts_excludes_muted_channels(identities, tmp_path):
     }
 
 
+def test_unread_counts_ignore_poll_unvotes(identities, tmp_path):
+    _, bob = identities
+    conn = init_db(tmp_path / "channels.sqlite3")
+    source = init_db(tmp_path / "source.sqlite3")
+    _join_at(conn, "general", 1000)
+    # A remote unvote after joining is hidden from listings, so it must not
+    # light the badge on its own.
+    unvote = create_message(
+        source,
+        bob,
+        "general",
+        "withdrew vote",
+        name="bob",
+        now=1001,
+        poll_unvote={"author": "ab" * 16, "sent_at": 1000.0},
+    )
+    store_message(conn, unvote, now=1001)
+    assert channel_unread_counts(conn) == {}
+
+    store_message(conn, _store_from(identities, source, bob, "general", "post", 1002), now=1002)
+    assert channel_unread_counts(conn) == {"general": 1}
+
+
 def test_unread_counts_empty_without_messages(tmp_path):
     conn = init_db(tmp_path / "channels.sqlite3")
     _join_at(conn, "general", 1000)
