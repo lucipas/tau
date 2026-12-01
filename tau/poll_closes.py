@@ -94,10 +94,13 @@ def _clean_target(value: Any) -> str:
     lowered = value.lower()
     if len(lowered) != 64:
         raise PollClosesError(f"not a post hash: {value!r}")
-    try:
-        bytes.fromhex(lowered)
-    except ValueError as exc:
-        raise PollClosesError(f"not a post hash: {value!r}") from exc
+    # bytes.fromhex skips ASCII whitespace, so a 64-character string
+    # of 62 hex digits plus two spaces would pass it — check the
+    # characters explicitly, so the target is exactly 64 hex characters
+    # as documented (see clean_group_poll_unvote_op in protocol.py,
+    # which guards the same hole for unvote operation ids).
+    if any(c not in "0123456789abcdef" for c in lowered):
+        raise PollClosesError(f"not a post hash: {value!r}")
     return lowered
 
 
