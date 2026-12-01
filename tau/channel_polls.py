@@ -23,6 +23,11 @@ Poll fields ride on the ordinary signed channel message (see
 :mod:`tau.channels`): ``poll_options``, ``poll_vote``, ``poll_close``
 and ``poll_unvote`` are covered by the message hash when present, so a
 relay cannot strip or swap them without breaking the signature.
+That also means a peer on an older build rejects a message carrying
+a field it does not know yet — its hash recomputation omits the
+field — so an unvote only counts once peers upgrade; until then the
+older peer keeps the withdrawn vote in its tally, exactly as votes
+and closes behaved when they were introduced.
 """
 
 from __future__ import annotations
