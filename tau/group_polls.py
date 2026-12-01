@@ -266,18 +266,17 @@ def _standing_vote_options(
     """
     if multiple:
         raw = vote.get("options")
-        if isinstance(raw, list) and raw:
-            chosen = sorted(
-                {
-                    index
-                    for index in raw
-                    if isinstance(index, int)
-                    and not isinstance(index, bool)
-                    and 0 <= index < len(options)
-                }
+        if (
+            isinstance(raw, list)
+            and raw
+            and all(
+                isinstance(index, int)
+                and not isinstance(index, bool)
+                and 0 <= index < len(options)
+                for index in raw
             )
-            if chosen:
-                return chosen
+        ):
+            return sorted(set(raw))
     option = vote.get("option")
     if (
         isinstance(option, int)
