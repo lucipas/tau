@@ -11543,6 +11543,8 @@ class TauNode:
             record["beacon"] = message["beacon"]
         if message.get("poll_options") is not None:
             record["poll_options"] = message["poll_options"]
+        if message.get("poll_multiple") is True:
+            record["poll_multiple"] = True
         if message.get("poll_vote") is not None:
             record["poll_vote"] = message["poll_vote"]
         if message.get("poll_unvote") is not None:
@@ -15469,6 +15471,7 @@ class TauNode:
                             contact=entry.contact,
                             edited_at=float(payload["sent_at"]),
                             poll_options=entry.poll_options,
+                            poll_multiple=entry.poll_multiple,
                             poll_vote=entry.poll_vote,
                             poll_unvote=entry.poll_unvote,
                             poll_close=entry.poll_close,
@@ -15505,6 +15508,7 @@ class TauNode:
                                     contact=entry.contact,
                                     edited_at=entry.edited_at,
                                     poll_options=entry.poll_options,
+                                    poll_multiple=entry.poll_multiple,
                                     poll_vote=entry.poll_vote,
                                     poll_unvote=entry.poll_unvote,
                                     poll_close=entry.poll_close,
