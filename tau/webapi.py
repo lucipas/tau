@@ -17140,6 +17140,17 @@ class _WebHandler(BaseHTTPRequestHandler):
                         400,
                     )
                     return
+                if image is None and image_alt is not None and image_alt.strip():
+                    self._send_json(
+                        {
+                            "error": {
+                                "message": "field 'image_alt' requires an 'image'"
+                            }
+                        },
+                        head_only,
+                        400,
+                    )
+                    return
                 location = body.get("location")
                 if location is not None:
                     if not isinstance(location, dict) or (
@@ -17452,6 +17463,17 @@ class _WebHandler(BaseHTTPRequestHandler):
                         400,
                     )
                     return
+                if image is None and image_alt is not None and image_alt.strip():
+                    self._send_json(
+                        {
+                            "error": {
+                                "message": "field 'image_alt' requires an 'image'"
+                            }
+                        },
+                        head_only,
+                        400,
+                    )
+                    return
                 location = body.get("location")
                 if location is not None and not isinstance(location, dict):
                     self._send_json(
@@ -17667,6 +17689,17 @@ class _WebHandler(BaseHTTPRequestHandler):
                         400,
                     )
                     return
+                if image is None and image_alt is not None and image_alt.strip():
+                    self._send_json(
+                        {
+                            "error": {
+                                "message": "field 'image_alt' requires an 'image'"
+                            }
+                        },
+                        head_only,
+                        400,
+                    )
+                    return
                 location = body.get("location")
                 if location is not None:
                     if not isinstance(location, dict) or (
@@ -17785,6 +17818,17 @@ class _WebHandler(BaseHTTPRequestHandler):
                         {
                             "error": {
                                 "message": "field 'image_alt' must be a string"
+                            }
+                        },
+                        head_only,
+                        400,
+                    )
+                    return
+                if image is None and image_alt is not None and image_alt.strip():
+                    self._send_json(
+                        {
+                            "error": {
+                                "message": "field 'image_alt' requires an 'image'"
                             }
                         },
                         head_only,
