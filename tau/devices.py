@@ -93,9 +93,14 @@ def _clean_hex(value: Any, field: str) -> str:
     if not isinstance(value, str) or len(value) != 32:
         raise DevicesError(f"pairing bundle has an invalid {field}")
     lowered = value.lower()
-    try:
-        bytes.fromhex(lowered)
-    except ValueError:
+    # bytes.fromhex skips ASCII whitespace, so a 32-character string
+    # of 30 hex digits plus two spaces would pass it and be stored
+    # with the spaces still in it — a token that could never match
+    # the canonical form it names. Check the characters explicitly,
+    # so the value is exactly 32 hex characters as documented (see
+    # clean_group_poll_unvote_op in protocol.py, which guards the
+    # same hole for unvote operation ids).
+    if any(c not in "0123456789abcdef" for c in lowered):
         raise DevicesError(f"pairing bundle has an invalid {field}")
     return lowered
 

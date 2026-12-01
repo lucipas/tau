@@ -23,6 +23,7 @@ from tau.devices import (
     MAX_PAIRING_TTL_SECONDS,
     DeviceRegistry,
     DevicesError,
+    _clean_hex,
     build_pairing_bundle,
     snapshot_pairing_history,
     verify_pairing_bundle,
@@ -137,6 +138,32 @@ def test_pairing_bundle_malformed_rejected():
     unsigned = {key: value for key, value in bundle.items() if key != "sig"}
     with pytest.raises(DevicesError, match="signature"):
         verify_pairing_bundle(unsigned, now=1100.0)
+
+
+def test_clean_hex_rejects_whitespace_padded_value():
+    # bytes.fromhex skips ASCII whitespace, so a 32-character string
+    # of 30 hex digits plus two spaces used to pass validation and be
+    # stored with the spaces still in it — a token that could never
+    # match the canonical form it names.
+    with pytest.raises(DevicesError):
+        _clean_hex("ab" * 15 + "  ", "token")
+    with pytest.raises(DevicesError):
+        _clean_hex("  " + "ab" * 15, "token")
+    with pytest.raises(DevicesError):
+        _clean_hex("ab" * 15 + "\t\t", "token")
+    with pytest.raises(DevicesError):
+        _clean_hex("g" * 32, "token")
+    assert _clean_hex("AB" * 16, "token") == "ab" * 16
+
+
+def test_pairing_bundle_whitespace_token_rejected():
+    # A re-signed bundle whose token carries whitespace must be
+    # rejected at the boundary, not stored with spaces in it.
+    identity = _identity()
+    bundle = build_pairing_bundle(identity, now=1000.0)
+    spaced = _tampered(bundle, "token", "ab" * 15 + "  ")
+    with pytest.raises(DevicesError):
+        verify_pairing_bundle(_resign(identity, spaced), now=1100.0)
 
 
 def test_pairing_bundle_oversize_identity_rejected():
