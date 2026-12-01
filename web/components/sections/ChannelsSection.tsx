@@ -541,15 +541,6 @@ export default function ChannelsSection() {
     }
   }
 
-  async function handleUnvotePoll(hash: string) {
-    setError(null);
-    try {
-      await channels.unvote(hash);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
   async function handleUnpin(hash: string) {
     setError(null);
     try {
@@ -1128,15 +1119,6 @@ export default function ChannelsSection() {
                       <span className="text-xs text-zinc-400">
                         {m.poll?.total ?? 0} vote{(m.poll?.total ?? 0) === 1 ? "" : "s"}
                         {m.poll?.closed ? " · closed" : ""}
-                        {(m.poll?.my_vote ?? null) !== null && !m.poll?.closed && (
-                          <button
-                            type="button"
-                            onClick={() => void handleUnvotePoll(m.hash)}
-                            className="ml-2 underline hover:text-zinc-200"
-                          >
-                            Withdraw vote
-                          </button>
-                        )}
                         {m.poll?.own && !m.poll?.closed && (
                           <button
                             type="button"

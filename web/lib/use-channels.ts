@@ -38,7 +38,6 @@ import {
   setPinnedConversation,
   syncChannels,
   unpinChannelMessage,
-  unvoteChannelPoll,
   voteChannelPoll,
 } from "./api";
 import type {
@@ -92,7 +91,6 @@ export interface UseChannelsResult {
   ) => Promise<void>;
   poll: (question: string, options: string[]) => Promise<ChannelMessage>;
   vote: (poll: string, option: number) => Promise<ChannelMessage>;
-  unvote: (poll: string) => Promise<ChannelMessage>;
   closePoll: (poll: string) => Promise<ChannelMessage>;
   setTopic: (text: string) => Promise<void>;
   clearTopic: () => Promise<void>;
@@ -301,12 +299,6 @@ export function useChannels(pollMs = 30_000): UseChannelsResult {
       const cast = await voteChannelPoll(selected, poll, option);
       await refreshMessages(selected);
       return cast;
-    },
-    unvote: async (poll) => {
-      if (!selected) throw new Error("no channel selected");
-      const withdrawn = await unvoteChannelPoll(selected, poll);
-      await refreshMessages(selected);
-      return withdrawn;
     },
     closePoll: async (poll) => {
       if (!selected) throw new Error("no channel selected");

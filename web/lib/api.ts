@@ -1660,14 +1660,6 @@ export async function closeChannelPoll(channel: string, poll: string): Promise<C
   return data.message;
 }
 
-export async function unvoteChannelPoll(channel: string, poll: string): Promise<ChannelMessage> {
-  const data = await post<{ ok: boolean; message: ChannelMessage }>("/api/channels/unvote", {
-    channel,
-    poll,
-  });
-  return data.message;
-}
-
 export async function getChannelScheduled(channel?: string): Promise<ScheduledChannelMessage[]> {
   const data = await get<{ scheduled: ScheduledChannelMessage[]; count: number }>(
     `/api/channels/scheduled${query({ channel })}`,

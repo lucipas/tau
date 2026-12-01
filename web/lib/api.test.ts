@@ -80,7 +80,6 @@ import {
   stopBeacon,
   tanMediaUrl,
   unpinChannelMessage,
-  unvoteChannelPoll,
   unvoteDmPoll,
   unvoteGroupPoll,
   unvoteTanPoll,
@@ -259,13 +258,6 @@ describe("GET endpoints", () => {
     nextJson = { ok: true, message: { hash: "c".repeat(64) } };
     await closeChannelPoll("general", "p".repeat(64));
     expect(captured[0].url).toBe("/api/channels/close-poll");
-    expect(bodyOf(0)).toEqual({ channel: "general", poll: "p".repeat(64) });
-  });
-
-  it("withdraws a channel poll vote", async () => {
-    nextJson = { ok: true, message: { hash: "w".repeat(64) } };
-    await unvoteChannelPoll("general", "p".repeat(64));
-    expect(captured[0].url).toBe("/api/channels/unvote");
     expect(bodyOf(0)).toEqual({ channel: "general", poll: "p".repeat(64) });
   });
 

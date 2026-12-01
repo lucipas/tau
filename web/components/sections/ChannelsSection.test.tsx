@@ -532,13 +532,6 @@ describe("ChannelsSection", () => {
     await waitFor(() => expect(calls).toContain("POST /api/channels/vote"));
   });
 
-  it("withdraws a channel poll vote", async () => {
-    render(<ChannelsSection />);
-    fireEvent.click(await screen.findByRole("button", { name: /#mesh-general/ }));
-    fireEvent.click(await screen.findByRole("button", { name: "Withdraw vote" }));
-    await waitFor(() => expect(calls).toContain("POST /api/channels/unvote"));
-  });
-
   it("posts a channel poll from the composer", async () => {
     render(<ChannelsSection />);
     fireEvent.click(await screen.findByRole("button", { name: /#mesh-general/ }));
